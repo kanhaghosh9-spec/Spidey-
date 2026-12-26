@@ -527,8 +527,8 @@ async def resolve_ball(match, context, shot):
             f"💥 <b>{player_mention(batter)} departs for {batter.runs} runs! Better luck next time! 😮</b>"
         )
         await send_media(context.bot, match.chat_id, "wicket", wicket_text)
-        # The dismissed batter leaves the active batting rotation but remains on scoreboard.
-        batter.active = False
+        # OUT ends only this batting turn. The player stays active and can bowl
+        # after the current bowler becomes the next batter (important for 2-player matches).
         # Solo rule: the bowler who dismissed the batter becomes the next batter.
         match.batter_id = bowler.user_id
         next_bowler = next(
@@ -616,7 +616,8 @@ async def handle_batter_timeout(match, context):
     match.balls_done += 1
     match.over_wickets += 1
     match.over_ball_scores.append("W")
-    batter.active = False
+    # A batting timeout ends the batting turn, not the player's participation.
+    # Keep the player active so they can bowl after the current bowler bats.
     await context.bot.send_message(
         match.chat_id,
         f"⏰ <b>BATTER TIMEOUT! {player_mention(batter)} is OUT for not choosing a shot in time.</b>",
