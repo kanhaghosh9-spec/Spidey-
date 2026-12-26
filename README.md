@@ -1,51 +1,58 @@
-# Spidey Cricket Bot
-
-Python 3.10+ Telegram cricket game bot using `python-telegram-bot` v21.
-
-## Install
-```bash
-python -m venv .venv
-# Linux/macOS:
-source .venv/bin/activate
-# Windows:
-.venv\\Scripts\\activate
+# Spidey Cricket Bot — Solo Edition
+Python 3.10+ Telegram group cricket game bot.
+Files
+main.py — complete Solo Mode bot
+requirements.txt — dependencies
+media_keys.json — created automatically after media is set
+Environment variables
+Set these in your hosting dashboard:
+BOT_TOKEN — token from BotFather
+OWNER_ID — your numeric Telegram user ID
+BOT_USERNAME — bot username without @ (used only for reference/configuration)
+Install and run
 pip install -r requirements.txt
-cp .env.example .env
-```
-Edit `.env` with the bot token and numeric Telegram owner ID, then:
-```bash
 python main.py
-```
-
-## Hosting
-Upload the project to GitHub, connect the repository to FadeHost, set the start command to `python main.py`, and add `BOT_TOKEN`, `OWNER_ID`, and `BOT_USERNAME` as environment variables.
-
-## First-time DM setup
-Every player who will submit a ball action must open the bot and press **Start** once. Telegram does not allow bots to initiate private chats. In a match, use the **Bowl Now** button to open the bot DM, then send `/play` and follow the prompt.
-
-## Commands
-- `/Startcricket` — host opens a match and chooses Solo / Team / 1v1.
-- Solo: `/joinsolo`, `/leavesolo`, `/teams`, `/startsolo`
-- Team: `/jointeama`, `/jointeamb`
-- Match controls: `/batting`, `/batting N`, `/bowling`, `/bowling N`, `/shift`, `/rebat`, `/add`
-- Permissions: `/sudo` (reply to a user or pass a numeric user ID), `/rmsudo`
-- `/setmedia KEY` (reply to a Telegram media message) — owner only. `/media` shows keys.
-- `/endmatch` — host/owner, with owner-protection rule for sudo users.
-
-## Media keys
-`toss`, `batting_squad`, `bowling_squad`, `batter_entry`, `bowler_entry`,
-`batting_call`, `runup`, `dot_ball_video`, `one_video`, `two_video`,
-`three_video`, `four_video`, `five_video`, `six_video`, `wicket_video`.
-
-Send a media item in the group, reply to it with `/setmedia KEY`. Media IDs are saved in `media_keys.json`.
-
-## Rules implemented
-- Team bowler chooses 0–6; Solo/1v1 bowler chooses 1–6.
-- Batter chooses 0–6 in all modes. A matching batter/bowler number is a wicket; otherwise the batter's number is added as runs. Batter's 0 is a dot ball.
-- Four consecutive identical batter choices cause the batter to be out (as discussed, interpreted as any same number repeated four times).
-- Team captains are claimed by the first eligible player to press their team's captain button.
-- Toss: one captain calls Heads/Tails, the other chooses the toss; winner chooses bat/bowl.
-- Player of the Match is selected automatically by runs + wickets (simple built-in points formula).
-
-## Notes / assumptions
-This is a first testable implementation. The initial spec did not define innings length, overs, tie-breakers, extras, or exact toss-caller selection. This version uses a configurable default of 6 overs per innings (`OVERS_PER_INNINGS` in `main.py`) and a simple toss flow. Review it in a private test group before production use.
+Hosting start command:
+python main.py
+First-time setup
+Every player who may bowl must open the bot in private chat and press Start once. Telegram bots cannot start a private conversation with a user.
+Solo match flow
+Add the bot to a Telegram group.
+Use /startcricket in the group.
+Choose a 3-ball or 6-ball spell.
+Players use /joinsolo; /leavesolo leaves the queue.
+Queue lasts 50 seconds. Host can use /forcestart.
+The bot assigns the first two players as batter and bowler. Host can change them with /batting N and /bowling N.
+Bowler chooses 1–6 in private chat; batter chooses 1–6 in the group.
+Matching numbers = OUT. Different numbers = runs equal to the batter's number.
+Timers
+Queue, bowler delivery and batter shot selection: 50 seconds.
+Reminders at 30, 15 and 5 seconds remaining.
+Each reminder is automatically deleted after 15 seconds.
+Batter timeout = OUT.
+Bowler timeout = removed from active match; /rejoin sends a request to the host.
+Commands
+/startcricket — group-only Solo setup
+/joinsolo — join queue; during a live match, request to join
+/leavesolo — leave the queue
+/teams — show Solo lineup
+/forcestart — host starts early
+/rejoin — request re-entry after being removed
+/scoreboard — player scores
+/batting N — host selects batter
+/bowling N — host selects bowler
+/setmedia KEY — owner sets global media by replying to a photo/video/GIF
+/media — show global media status
+/endmatch — host ends match
+/help — command list
+Global media keys
+solo, runup, stance, 1run, 2runs, 3runs, 4runs, 5runs, 6runs, wicket
+Example:
+Send a photo, video or GIF in a chat where the bot can access it.
+Reply to that media message with /setmedia runup.
+The saved media is used globally in all groups.
+Notes
+Player of the Match is selected automatically from runs and wickets.
+The Player of the Match announcement uses the selected player's Telegram profile photo when Telegram makes it available to the bot.
+Match state is kept in memory; restarting the bot ends the in-progress match state. Global media keys are stored in media_keys.json.
+Test in a private test group before using in a large group.
