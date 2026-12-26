@@ -1,4 +1,3 @@
-
 import os
 import json
 import html
@@ -6,8 +5,10 @@ import random
 import logging
 import asyncio
 import signal
+import io
 from dataclasses import dataclass, field
 from typing import Optional
+from PIL import Image, ImageDraw, ImageFont
 
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -140,21 +141,21 @@ def get_match(update):
 def player_mention(player):
     return mention(player.user_id, player.name)
 
-async def send_media(bot, chat_id, key, caption):
+async def send_media(bot, chat_id, key, caption, reply_markup=None):
     """Send the globally configured photo/video/GIF, or bold text fallback."""
     file_id = MEDIA.get(key)
     if not file_id:
-        await bot.send_message(chat_id, caption, parse_mode="HTML")
+        await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=reply_markup)
         return
     try:
         kind = file_id.get("kind", "photo") if isinstance(file_id, dict) else "photo"
         fid = file_id.get("file_id") if isinstance(file_id, dict) else file_id
         if kind == "video":
-            await bot.send_video(chat_id, fid, caption=caption, parse_mode="HTML")
+            await bot.send_video(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup)
         elif kind == "animation":
-            await bot.send_animation(chat_id, fid, caption=caption, parse_mode="HTML")
+            await bot.send_animation(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup)
         else:
-            await bot.send_photo(chat_id, fid, caption=caption, parse_mode="HTML")
+            await bot.send_photo(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup)
     except Exception:
         log.exception("Media send failed for key %s", key)
         await bot.send_message(chat_id, caption, parse_mode="HTML")
@@ -215,9 +216,13 @@ async def reminder_job(context):
     if data["phase"] == "joining":
         text = f"⏳ <b>{remaining} seconds left to join SOLO!</b>"
     elif data["phase"] == "bowler":
-        text = f"🥎 <b>{remaining} seconds left for the bowler to deliver!</b>"
+        bowler = match.players.get(match.bowler_id)
+        who = player_mention(bowler) if bowler else "Bowler"
+        text = f"🥎 {who}, <b>{remaining} seconds left to deliver your ball!</b>"
     else:
-        text = f"🏏 <b>{remaining} seconds left for the batter to choose a shot!</b>"
+        batter = match.players.get(match.batter_id)
+        who = player_mention(batter) if batter else "Batter"
+        text = f"🏏 {who}, <b>{remaining} seconds left to play your shot!</b>"
     await send_timed_reminder(context, match.chat_id, text)
 
 async def timeout_job(context):
@@ -403,10 +408,13 @@ async def begin_ball(match, context):
     # Clear stale DM assignments and set current bowler.
     PENDING_DM[bowler.user_id] = (match.chat_id, match.code, turn)
 
+    bot_link = "https://t.me/" + (BOT_USERNAME or "SpideyCricketBot")
+    dm_button = InlineKeyboardMarkup([[InlineKeyboardButton("📩 OPEN BOT DM", url=bot_link)]])
     await send_media(
         context.bot, match.chat_id, "runup",
         f"🥎 <b>{esc(bowler.name)} IS ON THE ATTACK!</b>\n\n"
-        f"🎯 <b>{mention(bowler.user_id, bowler.name)}, check your DM — it's your turn to bowl!</b>"
+        f"🎯 <b>{mention(bowler.user_id, bowler.name)}, check your DM — it's your turn to bowl!</b>",
+        reply_markup=dm_button
     )
     dm_keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(str(n), callback_data=f"bowl:{match.chat_id}:{turn}:{n}")
@@ -473,12 +481,7 @@ async def ask_batter(match, context):
         f"🏏 <b>{mention(batter.user_id, batter.name)}, you're on strike!</b>\n"
         "🎯 <b>Pick your shot — send a number (1–6)!</b>"
     )
-    prompt = await context.bot.send_message(
-        match.chat_id,
-        f"🏏 <b>{mention(batter.user_id, batter.name)}, reply to THIS message with your shot (1–6):</b>",
-        parse_mode="HTML"
-    )
-    match.batter_prompt_id = prompt.message_id
+    match.batter_prompt_id = None
 
 async def bat_callback(update, context):
     query = update.callback_query
@@ -526,11 +529,13 @@ async def resolve_ball(match, context, shot):
         await send_media(context.bot, match.chat_id, "wicket", wicket_text)
         # The dismissed batter leaves the active batting rotation but remains on scoreboard.
         batter.active = False
-        next_batter = next(
+        # Solo rule: the bowler who dismissed the batter becomes the next batter.
+        match.batter_id = bowler.user_id
+        next_bowler = next(
             (p.user_id for p in match.players.values() if p.active and p.user_id != bowler.user_id),
             None
         )
-        match.batter_id = next_batter
+        match.bowler_id = next_bowler
     else:
         batter.runs += shot
         match.over_runs += shot
@@ -544,16 +549,10 @@ async def resolve_ball(match, context, shot):
         )
         await send_media(context.bot, match.chat_id, key, text)
 
-    # Rotate the bowler to the next active player who is not the batter.
-    active_ids = [p.user_id for p in match.players.values() if p.active]
-    if match.batter_id is None:
+    if match.batter_id is None or match.bowler_id is None:
         await finish_match(match, context)
         return
-    candidates = [uid for uid in active_ids if uid != match.batter_id]
-    if candidates:
-        current_index = active_ids.index(match.bowler_id) if match.bowler_id in active_ids else -1
-        ordered = active_ids[current_index+1:] + active_ids[:current_index+1]
-        match.bowler_id = next((uid for uid in ordered if uid in candidates), candidates[0])
+    # The same bowler keeps bowling until the batter is OUT.
     match.phase = "live"
     await begin_ball(match, context)
 
@@ -583,12 +582,10 @@ async def text_number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await accept_delivery(match, context, user.id, number, source_message=msg)
         return
 
-    # Batter must reply to the active shot prompt with a number.
+    # Solo batter may send 1–6 directly in the group; no reply is required.
     if update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         match = MATCHES.get(update.effective_chat.id)
         if not match or match.phase != "batter" or user.id != match.batter_id:
-            return
-        if not msg.reply_to_message or msg.reply_to_message.message_id != match.batter_prompt_id:
             return
         cancel_match_jobs(context, match.chat_id)
         match.batter_prompt_id = None
@@ -625,12 +622,14 @@ async def handle_batter_timeout(match, context):
         f"⏰ <b>BATTER TIMEOUT! {player_mention(batter)} is OUT for not choosing a shot in time.</b>",
         parse_mode="HTML"
     )
-    next_batter = next(
-        (p.user_id for p in match.players.values() if p.active and p.user_id != match.bowler_id),
+    previous_bowler_id = match.bowler_id
+    match.batter_id = previous_bowler_id if previous_bowler_id in match.players and match.players[previous_bowler_id].active else None
+    next_bowler = next(
+        (p.user_id for p in match.players.values() if p.active and p.user_id != match.batter_id),
         None
     )
-    match.batter_id = next_batter
-    if not next_batter:
+    match.bowler_id = next_bowler
+    if not match.batter_id or not next_bowler:
         await finish_match(match, context)
         return
     match.phase = "live"
@@ -785,6 +784,67 @@ async def send_over_summary(match, context):
         parse_mode="HTML"
     )
 
+def make_solo_scorecard(match):
+    """Create a polished blue-theme final scorecard image with Pillow."""
+    W, H = 1600, 1000
+    bg = (12, 35, 78)          # Blue shade 15-inspired deep blue
+    blue = (25, 83, 160)
+    accent = (66, 156, 255)
+    white = (255, 255, 255)
+    pale = (225, 237, 252)
+    img = Image.new("RGB", (W, H), bg)
+    d = ImageDraw.Draw(img)
+    try:
+        bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+        f_brand = ImageFont.truetype(bold, 34)
+        f_title = ImageFont.truetype(bold, 78)
+        f_head = ImageFont.truetype(bold, 32)
+        f_name = ImageFont.truetype(bold, 25)
+        f_small = ImageFont.truetype(regular, 21)
+        f_score = ImageFont.truetype(bold, 27)
+    except OSError:
+        f_brand = f_title = f_head = f_name = f_small = f_score = ImageFont.load_default()
+    # Asymmetric panels; distinct from the supplied reference layout.
+    d.rounded_rectangle((55, 55, 1545, 945), radius=42, fill=(17, 48, 101), outline=(75, 145, 225), width=3)
+    d.rounded_rectangle((85, 85, 1515, 275), radius=30, fill=blue)
+    d.text((125, 112), "♛  SPIDEY CRICKET BOT", font=f_brand, fill=white)
+    d.text((125, 166), "MATCH SCORE", font=f_title, fill=white)
+    players = sorted(match.players.values(), key=lambda p: (p.runs, p.wickets, -p.outs), reverse=True)
+    winner = players[0] if players else None
+    if winner:
+        d.rounded_rectangle((1040, 115, 1460, 245), radius=24, fill=(235, 244, 255))
+        d.text((1070, 132), "TOP PERFORMER", font=f_small, fill=blue)
+        d.text((1070, 172), winner.name[:22], font=f_head, fill=bg)
+    d.text((120, 320), "FINAL STANDINGS", font=f_head, fill=white)
+    d.text((1160, 325), "RUNS (BALLS)   WKTS", font=f_small, fill=pale)
+    y = 385
+    max_runs = max([p.runs for p in players] + [1])
+    for i, player in enumerate(players[:10], 1):
+        d.rounded_rectangle((105, y-12, 1495, y+76), radius=18, fill=(238, 245, 255) if i == 1 else (27, 66, 126))
+        fg = bg if i == 1 else white
+        badge = (255, 194, 55) if i == 1 else accent
+        d.rounded_rectangle((125, y+5, 178, y+58), radius=14, fill=badge)
+        d.text((142, y+13), str(i), font=f_name, fill=bg)
+        d.text((205, y+8), player.name[:27], font=f_name, fill=fg)
+        bar_x, bar_y, bar_w = 650, y+25, 340
+        d.rounded_rectangle((bar_x, bar_y, bar_x+bar_w, bar_y+18), radius=9, fill=(185, 205, 230) if i == 1 else (61, 96, 145))
+        fill_w = max(8, int(bar_w * player.runs / max_runs))
+        d.rounded_rectangle((bar_x, bar_y, bar_x+fill_w, bar_y+18), radius=9, fill=accent if i != 1 else (240, 177, 24))
+        d.text((1040, y+10), f"{player.runs} ({player.balls_faced})", font=f_score, fill=fg)
+        d.text((1320, y+13), str(player.wickets), font=f_score, fill=fg)
+        y += 92
+        if y > 850:
+            break
+    d.line((120, 875, 1480, 875), fill=(92, 139, 195), width=2)
+    d.text((125, 895), "SOLO MATCH  •  FINAL SCORECARD", font=f_small, fill=pale)
+    d.text((1190, 895), f"BALLS PLAYED: {match.balls_done}", font=f_small, fill=pale)
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    out.seek(0)
+    out.name = "spidey_solo_scorecard.png"
+    return out
+
 async def finish_match(match, context):
     if match.phase == "finished":
         return
@@ -804,6 +864,14 @@ async def finish_match(match, context):
         parse_mode="HTML"
     )
     await scoreboard_for_chat(match, context)
+    try:
+        scorecard = make_solo_scorecard(match)
+        await context.bot.send_photo(
+            match.chat_id, photo=scorecard,
+            caption="🏆 <b>SOLO MATCH — FINAL SCORECARD</b>", parse_mode="HTML"
+        )
+    except Exception:
+        log.exception("Could not generate/send Solo scorecard image")
     if match.pom_sent:
         return
     match.pom_sent = True
@@ -833,7 +901,7 @@ async def finish_match(match, context):
 async def scoreboard_for_chat(match, context):
     players = sorted(match.players.values(), key=lambda p: (p.runs, p.wickets), reverse=True)
     lines = [
-        f"<b>{i}.</b> {player_mention(p)} — <b>{p.runs} runs, {p.wickets} wickets</b>"
+        f"<b>{i}.</b> {player_mention(p)} — <b>{p.runs} ({p.balls_faced}) balls, {p.wickets} wickets</b>"
         for i, p in enumerate(players, 1)
     ]
     await context.bot.send_message(
