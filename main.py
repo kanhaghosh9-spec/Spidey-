@@ -1,450 +1,881 @@
-import os, json, logging, secrets, string, asyncio, signal
+import os
+import json
+import html
+import random
+import logging
+import asyncio
+import signal
 from dataclasses import dataclass, field
 from typing import Optional
+
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters)
+from telegram.constants import ChatType
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler, MessageHandler,
+    ContextTypes, filters, Defaults
+)
 
 load_dotenv()
-TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
-BOT_USERNAME = os.getenv("BOT_USERNAME", "spideycricketbot").lstrip("@")
-OVERS_PER_INNINGS = 6
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 MEDIA_FILE = "media_keys.json"
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("spidey-cricket")
 
-MEDIA_KEYS = ["toss","batting_squad","bowling_squad","batter_entry","bowler_entry",
-"batting_call","runup","dot_ball_video","one_video","two_video","three_video",
-"four_video","five_video","six_video","wicket_video"]
+MEDIA_KEYS = [
+    "solo", "runup", "stance", "1run", "2runs", "3runs",
+    "4runs", "5runs", "6runs", "wicket"
+]
+
+RUN_COMMENTARY = {
+    1: [
+        "🏃 Quick single! Smart running between the wickets!",
+        "⚡ Just a single, keeping the scoreboard moving!",
+        "🎯 Nicely placed! One run added!"
+    ],
+    2: [
+        "🔥 Excellent running! Two more!",
+        "🏃 Great running between the wickets!",
+        "⚡ They come back for two!"
+    ],
+    3: [
+        "💥 Brilliant placement! Three runs collected!",
+        "🏃 Excellent running between the wickets!",
+        "🔥 What a shot! Three on the board!"
+    ],
+    4: [
+        "🏏 FOUR! Cracked away to the boundary!",
+        "💥 Beautiful timing! That's four!",
+        "🚀 Racing away! BOUNDARY!"
+    ],
+    5: [
+        "⚡ FIVE! What an unexpected bonus!",
+        "🔥 Brilliant running! Five added!",
+        "🏃 That's five! The pressure is building!"
+    ],
+    6: [
+        "🚀 SIX! OUT OF THE PARK!",
+        "💥 Maximum! What a massive hit!",
+        "🏏 Straight into the stands! SIX!"
+    ],
+}
+WICKET_COMMENTARY = [
+    "🚨 WICKET! WHAT A DELIVERY! ❌",
+    "💥 THAT'S A BIG BREAKTHROUGH! WICKET!",
+    "🥎 HOWZAT! THE BATTER IS OUT!"
+]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+log = logging.getLogger("spidey-cricket")
 
 def load_media():
     try:
-        with open(MEDIA_FILE, "r", encoding="utf-8") as f: return json.load(f)
-    except (OSError, json.JSONDecodeError): return {}
-def save_media(data):
-    with open(MEDIA_FILE, "w", encoding="utf-8") as f: json.dump(data, f, indent=2)
+        with open(MEDIA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+def save_media():
+    with open(MEDIA_FILE, "w", encoding="utf-8") as f:
+        json.dump(MEDIA, f, indent=2, ensure_ascii=False)
 
 MEDIA = load_media()
-MATCHES = {}          # chat_id -> Match
+MATCHES = {}          # group chat_id -> Match
+PENDING_DM = {}       # user_id -> (chat_id, match_code, turn_id)
 SUDOS = set()
-DM_PENDING = {}       # user_id -> (chat_id, role, match_code)
+
 @dataclass
 class Player:
-    id: int
+    user_id: int
     name: str
+    username: Optional[str] = None
     runs: int = 0
     wickets: int = 0
     outs: int = 0
-    last_choices: list = field(default_factory=list)
+    active: bool = True
+    joined_order: int = 0
+
 @dataclass
 class Match:
     chat_id: int
     host_id: int
     host_name: str
-    mode: str
-    code: str = field(default_factory=lambda: secrets.token_hex(3))
+    spell_balls: int
+    code: str
     players: dict = field(default_factory=dict)
-    team_a: list = field(default_factory=list)
-    team_b: list = field(default_factory=list)
-    captains: dict = field(default_factory=dict)
-    toss_call: Optional[str] = None
-    toss_choice: Optional[str] = None
-    batting_team: str = "A"
-    bowling_team: str = "B"
-    innings: int = 1
-    batting_order: list = field(default_factory=list)
-    bowling_order: list = field(default_factory=list)
+    phase: str = "joining"
+    balls_done: int = 0
     batter_id: Optional[int] = None
     bowler_id: Optional[int] = None
-    runs: int = 0
-    wickets: int = 0
-    balls: int = 0
-    target: Optional[int] = None
-    active: bool = False
-    phase: str = "joining"
-    recent_events: list = field(default_factory=list)
+    delivery: Optional[int] = None
+    turn_id: int = 0
+    pom_sent: bool = False
+    queue_message_id: Optional[int] = None
 
-def pname(p): return p.name
-def is_owner(uid): return uid == OWNER_ID
-def is_staff(m, uid): return is_owner(uid) or uid == m.host_id or uid in SUDOS
+def esc(value):
+    return html.escape(str(value or ""), quote=False)
+
+def mention(user_id, name):
+    return f'<a href="tg://user?id={user_id}">{esc(name)}</a>'
+
+def is_host(match, user_id):
+    return user_id == match.host_id or user_id == OWNER_ID or user_id in SUDOS
+
 def get_match(update):
     chat = update.effective_chat
     return MATCHES.get(chat.id) if chat else None
-def player_for(m, uid):
-    return m.players.get(uid)
-def add_player(m, user, team=None):
-    if user.id not in m.players:
-        m.players[user.id] = Player(user.id, user.full_name)
-    if team == "A" and user.id not in m.team_a: m.team_a.append(user.id)
-    if team == "B" and user.id not in m.team_b: m.team_b.append(user.id)
-def list_names(m, ids):
-    return "\n".join(f"{i}. {m.players[x].name}" for i,x in enumerate(ids,1)) or "—"
-async def send_media_or_text(bot, chat_id, key, caption):
-    fid = MEDIA.get(key)
+
+def player_mention(player):
+    return mention(player.user_id, player.name)
+
+async def send_media(bot, chat_id, key, caption):
+    """Send the globally configured photo/video/GIF, or bold text fallback."""
+    file_id = MEDIA.get(key)
+    if not file_id:
+        await bot.send_message(chat_id, caption, parse_mode="HTML")
+        return
     try:
-        if fid:
-            if key.endswith("_video") or key in ("toss","batting_call","runup"):
-                await bot.send_video(chat_id, fid, caption=caption)
-            else:
-                await bot.send_photo(chat_id, fid, caption=caption)
-        else: await bot.send_message(chat_id, caption)
+        kind = file_id.get("kind", "photo") if isinstance(file_id, dict) else "photo"
+        fid = file_id.get("file_id") if isinstance(file_id, dict) else file_id
+        if kind == "video":
+            await bot.send_video(chat_id, fid, caption=caption, parse_mode="HTML")
+        elif kind == "animation":
+            await bot.send_animation(chat_id, fid, caption=caption, parse_mode="HTML")
+        else:
+            await bot.send_photo(chat_id, fid, caption=caption, parse_mode="HTML")
     except Exception:
-        log.exception("Could not send media key %s", key)
-        await bot.send_message(chat_id, caption)
-async def cancel_job(context, name, chat_id):
-    for job in context.job_queue.get_jobs_by_name(name + str(chat_id)): job.schedule_removal()
-async def start_join_timer(context, m):
-    chat_id=m.chat_id
-    for seconds in (30,10):
-        context.job_queue.run_once(join_reminder, 60-seconds, data={"chat_id":chat_id,"seconds":seconds}, name=f"reminder{seconds}{chat_id}")
-    context.job_queue.run_once(join_timeout,60,data={"chat_id":chat_id},name=f"timeout{chat_id}")
-async def join_reminder(context):
-    d=context.job.data; m=MATCHES.get(d["chat_id"])
-    if m and m.phase=="joining":
-        await context.bot.send_message(m.chat_id, f"⏳ {d['seconds']} seconds left to join!")
-async def join_timeout(context):
-    m=MATCHES.get(context.job.data["chat_id"])
-    if not m or m.phase!="joining": return
-    if m.mode=="solo": await start_solo(m, context)
-    elif m.mode=="team": await begin_captains(m, context)
-    else: await begin_dual(m, context)
+        log.exception("Media send failed for key %s", key)
+        await bot.send_message(chat_id, caption, parse_mode="HTML")
+
+async def safe_delete(bot, chat_id, message_id):
+    try:
+        await bot.delete_message(chat_id, message_id)
+    except Exception:
+        pass
+
+async def delete_reminder_job(context):
+    data = context.job.data
+    await safe_delete(context.bot, data["chat_id"], data["message_id"])
+
+async def send_timed_reminder(context, chat_id, text):
+    try:
+        msg = await context.bot.send_message(chat_id, f"<b>{text}</b>", parse_mode="HTML")
+        context.job_queue.run_once(
+            delete_reminder_job,
+            15,
+            data={"chat_id": chat_id, "message_id": msg.message_id},
+            name=f"delete-reminder-{chat_id}-{msg.message_id}"
+        )
+    except Exception:
+        log.exception("Could not send reminder")
+
+def cancel_match_jobs(context, chat_id):
+    for job in context.job_queue.jobs():
+        if job.name and job.name.startswith(f"spidey-{chat_id}-"):
+            job.schedule_removal()
+
+def schedule_countdown(context, match, phase):
+    """50 seconds total; reminders at 30, 15 and 5 seconds remaining."""
+    chat_id = match.chat_id
+    match.turn_id += 1
+    token = match.turn_id
+    for remaining in (30, 15, 5):
+        context.job_queue.run_once(
+            reminder_job,
+            50 - remaining,
+            data={"chat_id": chat_id, "token": token, "remaining": remaining, "phase": phase},
+            name=f"spidey-{chat_id}-rem-{token}-{remaining}"
+        )
+    context.job_queue.run_once(
+        timeout_job,
+        50,
+        data={"chat_id": chat_id, "token": token, "phase": phase},
+        name=f"spidey-{chat_id}-timeout-{token}"
+    )
+    return token
+
+async def reminder_job(context):
+    data = context.job.data
+    match = MATCHES.get(data["chat_id"])
+    if not match or match.turn_id != data["token"] or match.phase != data["phase"]:
+        return
+    remaining = data["remaining"]
+    if data["phase"] == "joining":
+        text = f"⏳ <b>{remaining} seconds left to join SOLO!</b>"
+    elif data["phase"] == "bowler":
+        text = f"🥎 <b>{remaining} seconds left for the bowler to deliver!</b>"
+    else:
+        text = f"🏏 <b>{remaining} seconds left for the batter to choose a shot!</b>"
+    await send_timed_reminder(context, match.chat_id, text)
+
+async def timeout_job(context):
+    data = context.job.data
+    match = MATCHES.get(data["chat_id"])
+    if not match or match.turn_id != data["token"] or match.phase != data["phase"]:
+        return
+    if data["phase"] == "joining":
+        await start_match(match, context)
+    elif data["phase"] == "bowler":
+        await handle_bowler_timeout(match, context)
+    elif data["phase"] == "batter":
+        await handle_batter_timeout(match, context)
 
 async def startcricket(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat=update.effective_chat; user=update.effective_user
-    old=MATCHES.get(chat.id)
-    if old and old.phase!="finished":
-        await update.message.reply_text("A match is already running in this chat. End it first.")
+    if update.effective_chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await update.message.reply_text("<b>/startcricket works only in a group.</b>", parse_mode="HTML")
         return
-    kb=[[InlineKeyboardButton("🏏 Solo Mode",callback_data="mode:solo"),
-         InlineKeyboardButton("👥 Team Mode",callback_data="mode:team")],
-        [InlineKeyboardButton("⚔️ 1v1 Dual",callback_data="mode:dual")]]
-    await update.message.reply_text(f"🏏 {user.mention_html()} is setting up a cricket match. Choose a mode:",
-        reply_markup=InlineKeyboardMarkup(kb),parse_mode="HTML")
-async def mode_callback(update, context):
-    q=update.callback_query; await q.answer()
-    mode=q.data.split(":")[1]; chat_id=q.message.chat_id; user=q.from_user
-    if chat_id in MATCHES and MATCHES[chat_id].phase!="finished":
-        await q.edit_message_text("A match is already active here."); return
-    m=Match(chat_id,user.id,user.full_name,mode); MATCHES[chat_id]=m
-    if mode=="solo":
-        await q.edit_message_text("🏏 Solo match joining is open for 1 minute.\nUse /joinsolo to join and /leavesolo to leave.\nUse /startsolo to force start.")
-        await start_join_timer(context,m)
-    elif mode=="team":
-        await q.edit_message_text("👥 Team joining is open for 1 minute.\n/jointeama — Team A\n/jointeamb — Team B")
-        await start_join_timer(context,m)
-    else:
-        await q.edit_message_text("⚔️ 1v1 Dual: two players join using /joinsolo within 1 minute.")
-        await start_join_timer(context,m)
+    chat_id = update.effective_chat.id
+    old = MATCHES.get(chat_id)
+    if old and old.phase != "finished":
+        await update.message.reply_text("<b>A match is already active in this group.</b>", parse_mode="HTML")
+        return
+    user = update.effective_user
+    keyboard = [[
+        InlineKeyboardButton("🏏 3 BALL SPELL", callback_data=f"spell:3:{user.id}"),
+        InlineKeyboardButton("🏏 6 BALL SPELL", callback_data=f"spell:6:{user.id}")
+    ]]
+    await update.message.reply_text(
+        f"⚡ <b>THE SOLO BATTLE IS ON!</b>\n\n"
+        f"👤 {mention(user.id, user.full_name)} is ready to take on the pitch!\n"
+        f"🔥 Let the innings begin!\n\n"
+        f"<b>Choose your spell:</b>",
+        reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
+    )
+
+async def spell_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    if query.message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    chat_id = query.message.chat_id
+    old = MATCHES.get(chat_id)
+    if old and old.phase != "finished":
+        await query.answer("A match is already active.", show_alert=True)
+        return
+    _, spell_value, host_id_value = query.data.split(":")
+    spell = int(spell_value)
+    if query.from_user.id != int(host_id_value):
+        await query.answer("Only the person who started setup can choose the spell.", show_alert=True)
+        return
+    user = query.from_user
+    match = Match(
+        chat_id=chat_id, host_id=user.id, host_name=user.full_name,
+        spell_balls=spell, code=f"{chat_id}-{user.id}-{query.message.message_id}"
+    )
+    MATCHES[chat_id] = match
+    await query.edit_message_text(
+        f"🏏 <b>SOLO QUEUE IS OPEN!</b>\n\n"
+        f"⏱️ Players have <b>50 seconds</b> to join.\n"
+        f"Use /joinsolo to join and /leavesolo to leave.\n"
+        f"Host can use /forcestart to begin early.\n\n"
+        f"📋 Use /teams to check the lineup.",
+        parse_mode="HTML"
+    )
+    schedule_countdown(context, match, "joining")
 
 async def joinsolo(update, context):
-    m=get_match(update); u=update.effective_user
-    if not m or m.phase!="joining" or m.mode not in ("solo","dual"):
-        await update.message.reply_text("No Solo/Dual joining lobby is open."); return
-    add_player(m,u)
-    await update.message.reply_text(f"✅ {u.full_name} joined. Players: {len(m.players)}")
-async def leavesolo(update, context):
-    m=get_match(update); u=update.effective_user
-    if not m or m.phase!="joining" or u.id not in m.players:
-        await update.message.reply_text("You are not in an open Solo lobby."); return
-    m.players.pop(u.id,None); await update.message.reply_text("You left the lobby.")
-async def teams(update, context):
-    m=get_match(update)
-    if not m: await update.message.reply_text("No match found."); return
-    await update.message.reply_text("🏏 Solo players:\n"+list_names(m,list(m.players)))
-async def startsolo(update, context):
-    m=get_match(update)
-    if not m or m.mode not in ("solo","dual") or not is_staff(m,update.effective_user.id):
-        await update.message.reply_text("Only the host/staff can force-start a Solo/Dual match."); return
-    await start_solo(m,context)
-async def start_solo(m,context):
-    if m.phase!="joining": return
-    ids=list(m.players)
-    if m.mode=="dual" and len(ids)!=2:
-        await context.bot.send_message(m.chat_id,"Dual needs exactly 2 joined players."); return
-    if len(ids)<1:
-        await context.bot.send_message(m.chat_id,"No players joined."); return
-    m.phase="live"; m.active=True
-    m.team_a=ids[:]; m.team_b=ids[:]
-    m.batting_order=ids[:]; m.bowling_order=ids[:]
-    m.batter_id=ids[0]; m.bowler_id=ids[1] if len(ids)>1 else ids[0]
-    await send_media_or_text(context.bot,m.chat_id,"batting_squad","🏏 Solo players:\n"+list_names(m,ids))
-    await choose_next_ball(m,context)
-async def begin_dual(m,context):
-    await start_solo(m,context)
-
-async def jointeam(update,context,team):
-    m=get_match(update); u=update.effective_user
-    if not m or m.mode!="team" or m.phase!="joining":
-        await update.message.reply_text("No Team match lobby is open."); return
-    other=m.team_b if team=="A" else m.team_a
-    own=m.team_a if team=="A" else m.team_b
-    if u.id in other:
-        await update.message.reply_text("You already joined the other team."); return
-    if len(own)>=4:
-        await update.message.reply_text("This team already has 4 players."); return
-    add_player(m,u,team)
-    await update.message.reply_text(f"✅ {u.full_name} joined Team {team}.")
-async def jointeama(update,context): await jointeam(update,context,"A")
-async def jointeamb(update,context): await jointeam(update,context,"B")
-async def begin_captains(m,context):
-    if m.phase!="joining": return
-    if not m.team_a or not m.team_b:
-        await context.bot.send_message(m.chat_id,"Both teams need at least one player. Match lobby remains open; host can add players with /add.")
+    match = get_match(update)
+    user = update.effective_user
+    if not match or match.phase != "joining":
+        if match and match.phase == "live":
+            await create_join_request(update, context, match, rejoin=False)
+        else:
+            await update.message.reply_text("<b>There is no open SOLO queue.</b>", parse_mode="HTML")
         return
-    m.phase="captains"
-    await context.bot.send_message(m.chat_id,"🏏 Teams locked!\n\n🅰️ Team A\n"+list_names(m,m.team_a)+"\n\n🅱️ Team B\n"+list_names(m,m.team_b))
-    kb=[[InlineKeyboardButton("👑 Captain A",callback_data="cap:A"),
-         InlineKeyboardButton("👑 Captain B",callback_data="cap:B")]]
-    await context.bot.send_message(m.chat_id,"Captains: first eligible player from each team to press their team's button wins.",reply_markup=InlineKeyboardMarkup(kb))
-async def captain_callback(update,context):
-    q=update.callback_query; await q.answer()
-    m=MATCHES.get(q.message.chat_id); team=q.data.split(":")[1]; uid=q.from_user.id
-    if not m or m.phase!="captains": return
-    eligible=m.team_a if team=="A" else m.team_b
-    if uid not in eligible: await q.answer("You are not in Team "+team,show_alert=True); return
-    if team in m.captains: await q.answer("Captain already selected.",show_alert=True); return
-    m.captains[team]=uid
-    await q.message.reply_text(f"👑 {m.players[uid].name} is Captain {team}!")
-    if len(m.captains)==2: await start_toss(m,context)
-async def start_toss(m,context):
-    m.phase="toss"
-    await send_media_or_text(context.bot,m.chat_id,"toss","🪙 Toss time! Captain A, choose Heads or Tails.")
-    kb=[[InlineKeyboardButton("Heads",callback_data="toss_call:Heads"),InlineKeyboardButton("Tails",callback_data="toss_call:Tails")]]
-    await context.bot.send_message(m.chat_id,f"Captain A: {m.players[m.captains['A']].name}",reply_markup=InlineKeyboardMarkup(kb))
-async def toss_callback(update,context):
-    q=update.callback_query; await q.answer()
-    m=MATCHES.get(q.message.chat_id)
-    if not m or m.phase!="toss": return
-    kind,val=q.data.split(":")
-    if kind=="toss_call":
-        if q.from_user.id!=m.captains["A"] or m.toss_call: await q.answer("Only Captain A can call, once.",show_alert=True); return
-        m.toss_call=val
-        kb=[[InlineKeyboardButton("Heads",callback_data="toss_result:Heads"),InlineKeyboardButton("Tails",callback_data="toss_result:Tails")]]
-        await q.message.reply_text(f"Captain B ({m.players[m.captains['B']].name}), choose the toss result:",reply_markup=InlineKeyboardMarkup(kb))
+    if user.id in match.players:
+        await update.message.reply_text("<b>You are already in the SOLO queue.</b>", parse_mode="HTML")
+        return
+    match.players[user.id] = Player(
+        user_id=user.id, name=user.full_name, username=user.username,
+        joined_order=len(match.players) + 1
+    )
+    total = len(match.players)
+    await update.message.reply_text(
+        f"🏏 <b>{mention(user.id, user.full_name)} just joined SOLO! Total Players: {total}</b>",
+        parse_mode="HTML"
+    )
+
+async def leavesolo(update, context):
+    match = get_match(update)
+    uid = update.effective_user.id
+    if not match or match.phase != "joining" or uid not in match.players:
+        await update.message.reply_text("<b>You are not in an open SOLO queue.</b>", parse_mode="HTML")
+        return
+    match.players.pop(uid, None)
+    await update.message.reply_text("<b>👋 You left the SOLO queue.</b>", parse_mode="HTML")
+
+async def teams(update, context):
+    match = get_match(update)
+    if not match:
+        await update.message.reply_text("<b>No SOLO match found.</b>", parse_mode="HTML")
+        return
+    roster = list(match.players.values())
+    if not roster:
+        body = "<i>No players have joined yet.</i>"
     else:
-        if q.from_user.id!=m.captains["B"] or m.toss_choice: await q.answer("Only Captain B can choose.",show_alert=True); return
-        m.toss_choice=val
-        winner="A" if val==m.toss_call else "B"
-        await q.message.reply_text(f"🪙 {val}! Captain {winner} wins the toss. Choose batting or bowling:",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏏 Bat",callback_data=f"toss_decision:{winner}:bat"),
-            InlineKeyboardButton("🎯 Bowl",callback_data=f"toss_decision:{winner}:bowl")]]))
-async def toss_decision(update,context):
-    q=update.callback_query; await q.answer()
-    m=MATCHES.get(q.message.chat_id)
-    if not m or m.phase!="toss": return
-    _,winner,decision=q.data.split(":")
-    if q.from_user.id!=m.captains[winner]: await q.answer("Only toss winner can decide.",show_alert=True); return
-    m.batting_team=winner if decision=="bat" else ("B" if winner=="A" else "A")
-    m.bowling_team="B" if m.batting_team=="A" else "A"
-    m.batting_order=m.team_a[:] if m.batting_team=="A" else m.team_b[:]
-    m.bowling_order=m.team_b[:] if m.bowling_team=="B" else m.team_a[:]
-    m.phase="live"; m.active=True
-    await send_media_or_text(context.bot,m.chat_id,"batting_squad",f"🏏 Batting: Team {m.batting_team}\n"+list_names(m,m.batting_order))
-    await send_media_or_text(context.bot,m.chat_id,"bowling_squad",f"🎯 Bowling: Team {m.bowling_team}\n"+list_names(m,m.bowling_order))
-    await choose_next_ball(m,context)
-async def choose_next_ball(m,context):
-    if not m.active:return
-    if m.balls>=OVERS_PER_INNINGS*6 or (m.target is not None and m.runs>=m.target):
-        await finish_innings(m,context); return
-    if m.batter_id not in m.batting_order: m.batter_id=m.batting_order[0]
-    if m.bowler_id not in m.bowling_order: m.bowler_id=m.bowling_order[0]
-    batter=m.players[m.batter_id]; bowler=m.players[m.bowler_id]
-    await send_media_or_text(context.bot,m.chat_id,"batter_entry",f"🏏 Batter: {batter.name}")
-    await send_media_or_text(context.bot,m.chat_id,"bowler_entry",f"🎯 Bowler: {bowler.name}")
-    await send_media_or_text(context.bot,m.chat_id,"batting_call",f"🏏 {batter.name}, your turn! Open the bot DM and send /play.")
-    url=f"https://t.me/{BOT_USERNAME}"
-    await context.bot.send_message(m.chat_id,f"🎯 Bowling call — {bowler.name}, bowl from your DM.",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎯 Bowl Now",url=url)]]))
-    await send_media_or_text(context.bot,m.chat_id,"runup","🏃 Bowler run-up!")
-    await context.bot.send_message(m.chat_id,f"Batting: {m.runs}/{m.wickets} | Ball {m.balls+1} | Batter: {batter.name} | Bowler: {bowler.name}")
-    DM_PENDING[m.batter_id]=(m.chat_id,"batter",m.code)
-    DM_PENDING[m.bowler_id]=(m.chat_id,"bowler",m.code)
+        body = "\n".join(
+            f"<b>{i}.</b> {player_mention(p)}"
+            for i, p in enumerate(roster, 1)
+        )
+    await update.message.reply_text(
+        f"👤 <b>SOLO LINE UP</b>\n\n{body}\n\n"
+        f"👥 <b>Total Players: {len(roster)}</b>",
+        parse_mode="HTML"
+    )
+
+async def forcestart(update, context):
+    match = get_match(update)
+    if not match or match.phase != "joining":
+        await update.message.reply_text("<b>No SOLO queue is waiting to start.</b>", parse_mode="HTML")
+        return
+    if not is_host(match, update.effective_user.id):
+        await update.message.reply_text("<b>Only the host can use /forcestart.</b>", parse_mode="HTML")
+        return
+    cancel_match_jobs(context, match.chat_id)
+    await start_match(match, context)
+
+async def start_match(match, context):
+    if match.phase != "joining":
+        return
+    if len(match.players) < 2:
+        await context.bot.send_message(
+            match.chat_id,
+            "<b>At least 2 players are needed to start SOLO. The queue remains open; host can use /forcestart after more players join.</b>",
+            parse_mode="HTML"
+        )
+        # Restart a fresh 50-second queue window.
+        schedule_countdown(context, match, "joining")
+        return
+    match.phase = "live"
+    roster = list(match.players.keys())
+    match.batter_id = roster[0]
+    match.bowler_id = roster[1]
+    await send_media(
+        context.bot, match.chat_id, "solo",
+        "⚡ <b>THE SOLO BATTLE IS ON!</b>\n\n"
+        f"👤 <b>{mention(match.host_id, match.host_name)} is ready to take on the pitch!</b>\n"
+        "🔥 <b>Let the innings begin!</b>"
+    )
+    await context.bot.send_message(
+        match.chat_id,
+        f"👤 <b>SOLO LINE UP</b>\n\n" +
+        "\n".join(f"<b>{i}.</b> {player_mention(p)}" for i,p in enumerate(match.players.values(),1)),
+        parse_mode="HTML"
+    )
+    await begin_ball(match, context)
+
+async def begin_ball(match, context):
+    if match.phase != "live":
+        return
+    active_players = [p.user_id for p in match.players.values() if p.active]
+    if match.balls_done >= match.spell_balls or len(active_players) < 2:
+        await finish_match(match, context)
+        return
+    if match.batter_id not in match.players or not match.players[match.batter_id].active:
+        next_batter = next((uid for uid in active_players if uid != match.bowler_id), None)
+        match.batter_id = next_batter
+    if match.bowler_id not in match.players or not match.players[match.bowler_id].active:
+        next_bowler = next((uid for uid in active_players if uid != match.batter_id), None)
+        match.bowler_id = next_bowler
+    if not match.batter_id or not match.bowler_id or match.batter_id == match.bowler_id:
+        await finish_match(match, context)
+        return
+
+    batter = match.players[match.batter_id]
+    bowler = match.players[match.bowler_id]
+    match.delivery = None
+    match.phase = "bowler"
+    turn = schedule_countdown(context, match, "bowler")
+
+    # Clear stale DM assignments and set current bowler.
+    PENDING_DM[bowler.user_id] = (match.chat_id, match.code, turn)
+
+    await send_media(
+        context.bot, match.chat_id, "runup",
+        f"🥎 <b>{esc(bowler.name)} IS ON THE ATTACK!</b>\n\n"
+        f"🎯 <b>{mention(bowler.user_id, bowler.name)}, check your DM — it's your turn to bowl!</b>"
+    )
+    dm_keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(str(n), callback_data=f"bowl:{match.chat_id}:{turn}:{n}")
+        for n in range(1,4)
+    ],[
+        InlineKeyboardButton(str(n), callback_data=f"bowl:{match.chat_id}:{turn}:{n}")
+        for n in range(4,7)
+    ]])
     try:
-        await context.bot.send_message(m.batter_id,"🏏 Your batting turn. Send /play, then choose 0–6.")
-        await context.bot.send_message(m.bowler_id,"🎯 Your bowling turn. Send /play, then choose the allowed number.")
-    except Exception: pass
-async def play(update,context):
-    uid=update.effective_user.id; pending=DM_PENDING.get(uid)
-    if not pending:
-        await update.message.reply_text("No active ball assigned to you. Open the match's Bowl Now link and try again."); return
-    chat_id,role,code=pending; m=MATCHES.get(chat_id)
-    if not m or m.code!=code or not m.active:
-        DM_PENDING.pop(uid,None); await update.message.reply_text("That ball is no longer active."); return
-    if role=="batter":
-        kb=[[InlineKeyboardButton(str(i),callback_data=f"ball:batter:{i}") for i in range(7)]]
-        await update.message.reply_text("Choose your batting number (0–6):",reply_markup=InlineKeyboardMarkup(kb))
+        await context.bot.send_message(
+            bowler.user_id,
+            f"🥎 <b>Your delivery, {esc(bowler.name)}!</b>\n\n"
+            "<b>Choose your number (1–6):</b>",
+            reply_markup=dm_keyboard, parse_mode="HTML"
+        )
+    except Exception:
+        await context.bot.send_message(
+            match.chat_id,
+            f"⚠️ <b>{mention(bowler.user_id, bowler.name)}, please open the bot DM and press Start, then use /rejoin if needed.</b>",
+            parse_mode="HTML"
+        )
+
+async def bowl_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    try:
+        _, chat_id, turn, number = query.data.split(":")
+        chat_id, turn, number = int(chat_id), int(turn), int(number)
+    except Exception:
+        return
+    match = MATCHES.get(chat_id)
+    if not match or match.phase != "bowler" or match.turn_id != turn:
+        await query.answer("This delivery turn has expired.", show_alert=True)
+        return
+    if query.from_user.id != match.bowler_id:
+        await query.answer("This is not your bowling turn.", show_alert=True)
+        return
+    cancel_match_jobs(context, match.chat_id)
+    match.delivery = number
+    PENDING_DM.pop(query.from_user.id, None)
+    try:
+        await query.edit_message_text(
+            f"🥎 <b>Delivery selected: {number}</b>\n\n<b>Your delivery has been sent to the group.</b>",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+    await context.bot.send_message(
+        match.chat_id,
+        f"🥎 <b>Bowler's Delivery: {number}</b>",
+        parse_mode="HTML"
+    )
+    await ask_batter(match, context)
+
+async def ask_batter(match, context):
+    if match.phase != "bowler":
+        return
+    batter = match.players[match.batter_id]
+    match.phase = "batter"
+    turn = schedule_countdown(context, match, "batter")
+    await send_media(
+        context.bot, match.chat_id, "stance",
+        "🚨 <b>DELIVERY INCOMING! 🥎</b>\n\n"
+        f"🏏 <b>{mention(batter.user_id, batter.name)}, you're on strike!</b>\n"
+        "🎯 <b>Pick your shot — send a number (1–6)!</b>"
+    )
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(str(n), callback_data=f"bat:{match.chat_id}:{turn}:{n}") for n in range(1,4)],
+        [InlineKeyboardButton(str(n), callback_data=f"bat:{match.chat_id}:{turn}:{n}") for n in range(4,7)]
+    ])
+    await context.bot.send_message(
+        match.chat_id,
+        f"🏏 <b>{mention(batter.user_id, batter.name)}, choose your shot (1–6):</b>",
+        reply_markup=keyboard, parse_mode="HTML"
+    )
+
+async def bat_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    try:
+        _, chat_id, turn, number = query.data.split(":")
+        chat_id, turn, number = int(chat_id), int(turn), int(number)
+    except Exception:
+        return
+    match = MATCHES.get(chat_id)
+    if not match or match.phase != "batter" or match.turn_id != turn:
+        await query.answer("This batting turn has expired.", show_alert=True)
+        return
+    if query.from_user.id != match.batter_id:
+        await query.answer("This is not your batting turn.", show_alert=True)
+        return
+    cancel_match_jobs(context, match.chat_id)
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await resolve_ball(match, context, number)
+
+async def resolve_ball(match, context, shot):
+    batter = match.players[match.batter_id]
+    bowler = match.players[match.bowler_id]
+    delivery = match.delivery
+    match.balls_done += 1
+    if shot == delivery:
+        batter.outs += 1
+        bowler.wickets += 1
+        wicket_text = (
+            f"🏏 <b>Batter's Shot: {shot}</b>\n"
+            f"🥎 <b>Bowler's Delivery: {delivery}</b>\n\n"
+            f"{random.choice(WICKET_COMMENTARY)}\n"
+            f"💥 <b>{player_mention(batter)} departs for {batter.runs} runs! Better luck next time! 😮</b>"
+        )
+        await send_media(context.bot, match.chat_id, "wicket", wicket_text)
+        # The dismissed batter leaves the active batting rotation but remains on scoreboard.
+        batter.active = False
+        next_batter = next(
+            (p.user_id for p in match.players.values() if p.active and p.user_id != bowler.user_id),
+            None
+        )
+        match.batter_id = next_batter
     else:
-        low=1 if m.mode in ("solo","dual") else 0
-        kb=[[InlineKeyboardButton(str(i),callback_data=f"ball:bowler:{i}") for i in range(low,7)]]
-        await update.message.reply_text(f"Choose your bowling number ({low}–6):",reply_markup=InlineKeyboardMarkup(kb))
-async def ball_callback(update,context):
-    q=update.callback_query; await q.answer()
-    _,role,num=q.data.split(":"); num=int(num)
-    pending=DM_PENDING.get(q.from_user.id)
-    if not pending: await q.answer("No active ball.",show_alert=True); return
-    chat_id,expected,code=pending; m=MATCHES.get(chat_id)
-    if not m or not m.active or m.code!=code or role!=expected:
-        await q.answer("Not your turn.",show_alert=True); return
-    if role=="batter":
-        if q.from_user.id!=m.batter_id: return
-        m._batter_choice=num
-        await q.edit_message_text(f"Batting choice locked: {num}. Waiting for bowler.")
+        batter.runs += shot
+        key = f"{shot}run" if shot == 1 else f"{shot}runs"
+        commentary = random.choice(RUN_COMMENTARY[shot])
+        text = (
+            f"🏏 <b>Batter hit: {shot}!</b>\n"
+            f"💥 <b>{commentary}</b>\n\n"
+            f"🏃 <b>Great shot! {player_mention(batter)}: {batter.runs} runs!</b>"
+        )
+        await send_media(context.bot, match.chat_id, key, text)
+
+    await send_scoreboard_message(match, context)
+    # Rotate the bowler to the next active player who is not the batter.
+    active_ids = [p.user_id for p in match.players.values() if p.active]
+    if match.batter_id is None:
+        await finish_match(match, context)
+        return
+    candidates = [uid for uid in active_ids if uid != match.batter_id]
+    if candidates:
+        current_index = active_ids.index(match.bowler_id) if match.bowler_id in active_ids else -1
+        ordered = active_ids[current_index+1:] + active_ids[:current_index+1]
+        match.bowler_id = next((uid for uid in ordered if uid in candidates), candidates[0])
+    await begin_ball(match, context)
+
+async def handle_batter_timeout(match, context):
+    batter = match.players.get(match.batter_id)
+    if not batter:
+        await finish_match(match, context)
+        return
+    batter.outs += 1
+    batter.active = False
+    await context.bot.send_message(
+        match.chat_id,
+        f"⏰ <b>BATTER TIMEOUT! {player_mention(batter)} is OUT for not choosing a shot in time.</b>",
+        parse_mode="HTML"
+    )
+    next_batter = next(
+        (p.user_id for p in match.players.values() if p.active and p.user_id != match.bowler_id),
+        None
+    )
+    match.batter_id = next_batter
+    if not next_batter:
+        await finish_match(match, context)
+        return
+    await begin_ball(match, context)
+
+async def handle_bowler_timeout(match, context):
+    bowler = match.players.get(match.bowler_id)
+    if not bowler:
+        await finish_match(match, context)
+        return
+    bowler.active = False
+    PENDING_DM.pop(bowler.user_id, None)
+    await context.bot.send_message(
+        match.chat_id,
+        f"⏰ <b>BOWLER TIMEOUT! {player_mention(bowler)} has been removed from this match for not delivering in time.</b>\n"
+        "<b>They can use /rejoin and wait for host approval.</b>",
+        parse_mode="HTML"
+    )
+    next_bowler = next(
+        (p.user_id for p in match.players.values() if p.active and p.user_id != match.batter_id),
+        None
+    )
+    if not next_bowler:
+        await finish_match(match, context)
+        return
+    match.bowler_id = next_bowler
+    await begin_ball(match, context)
+
+async def create_join_request(update, context, match, rejoin=False):
+    user = update.effective_user
+    # Avoid duplicate pending requests.
+    key = f"joinreq:{match.chat_id}:{user.id}"
+    if context.application.bot_data.get(key):
+        await update.message.reply_text("<b>Your request is already waiting for the host.</b>", parse_mode="HTML")
+        return
+    context.application.bot_data[key] = True
+    label = "wants to rejoin the match" if rejoin else "wants to join the ongoing match"
+    caption = (
+        "📩 <b>SOLO MATCH JOIN REQUEST</b>\n\n"
+        f"👤 <b>{mention(user.id, user.full_name)} {label}!</b>\n"
+        "🎮 <b>Host, a new player is waiting for approval.</b>"
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ ACCEPT", callback_data=f"joinaccept:{match.chat_id}:{user.id}:{int(rejoin)}"),
+        InlineKeyboardButton("❌ DENY", callback_data=f"joindeny:{match.chat_id}:{user.id}")
+    ]])
+    await context.bot.send_message(
+        match.chat_id, caption, reply_markup=keyboard, parse_mode="HTML"
+    )
+
+async def rejoin(update, context):
+    match = get_match(update)
+    if not match or match.phase != "live":
+        await update.message.reply_text("<b>There is no live SOLO match to rejoin.</b>", parse_mode="HTML")
+        return
+    player = match.players.get(update.effective_user.id)
+    if not player or player.active:
+        await update.message.reply_text("<b>You do not have a pending rejoin request.</b>", parse_mode="HTML")
+        return
+    await create_join_request(update, context, match, rejoin=True)
+
+async def join_request_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    try:
+        action, chat_id, user_id, *rest = query.data.split(":")
+        chat_id, user_id = int(chat_id), int(user_id)
+    except Exception:
+        return
+    match = MATCHES.get(chat_id)
+    if not match or not is_host(match, query.from_user.id):
+        await query.answer("Only the host can decide this request.", show_alert=True)
+        return
+    key = f"joinreq:{chat_id}:{user_id}"
+    context.application.bot_data.pop(key, None)
+    if action == "joindeny":
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text("<b>❌ Join request denied by the host.</b>", parse_mode="HTML")
+        return
+    rejoining = bool(int(rest[0])) if rest else False
+    player = match.players.get(user_id)
+    if player and rejoining:
+        player.active = True
+    elif player is None:
+        try:
+            chat_member = await context.bot.get_chat_member(chat_id, user_id)
+            user = chat_member.user
+            match.players[user_id] = Player(
+                user_id=user_id, name=user.full_name, username=user.username,
+                joined_order=len(match.players)+1
+            )
+        except Exception:
+            await query.message.reply_text("<b>Could not add this player. Ask them to send /joinsolo in the group.</b>", parse_mode="HTML")
+            return
     else:
-        if q.from_user.id!=m.bowler_id: return
-        m._bowler_choice=num
-        await q.edit_message_text(f"Bowling choice locked: {num}.")
-    if hasattr(m,"_batter_choice") and hasattr(m,"_bowler_choice"):
-        b=m._batter_choice; w=m._bowler_choice
-        del m._batter_choice; del m._bowler_choice
-        await resolve_ball(m,context,b,w)
-async def resolve_ball(m,context,b,w):
-    batter=m.players[m.batter_id]; bowler=m.players[m.bowler_id]
-    m.balls+=1
-    batter.last_choices.append(b); batter.last_choices=batter.last_choices[-4:]
-    out=(b==w) or (len(batter.last_choices)==4 and len(set(batter.last_choices))==1)
-    if out:
-        m.wickets+=1; batter.outs+=1; bowler.wickets+=1
-        await send_media_or_text(context.bot,m.chat_id,"wicket_video",f"💥 WICKET! {batter.name} is OUT! (Bowler: {bowler.name})")
-        remaining=[x for x in m.batting_order if x!=m.batter_id]
-        if remaining: m.batter_id=remaining[(m.wickets-1)%len(remaining)]
+        await query.message.reply_text("<b>This player is already active.</b>", parse_mode="HTML")
+        return
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text("<b>✅ Host accepted the request. Player added to the SOLO lineup.</b>", parse_mode="HTML")
+    if match.phase == "live" and (match.batter_id is None or match.bowler_id is None):
+        await begin_ball(match, context)
+
+async def scoreboard(update, context):
+    match = get_match(update)
+    if not match:
+        await update.message.reply_text("<b>No match found.</b>", parse_mode="HTML")
+        return
+    players = sorted(
+        match.players.values(),
+        key=lambda p: (p.runs, p.wickets, -p.outs),
+        reverse=True
+    )
+    lines = []
+    for i, p in enumerate(players, 1):
+        status = "🟢 Playing" if p.active else "❌ Out/Removed"
+        lines.append(
+            f"<b>{i}.</b> {player_mention(p)} — <b>{p.runs} runs | {p.wickets} wickets</b> — {status}"
+        )
+    await update.message.reply_text(
+        "📊 <b>SOLO SCOREBOARD</b>\n\n" + ("\n".join(lines) if lines else "<i>No players.</i>") +
+        f"\n\n🏏 <b>Balls: {match.balls_done}/{match.spell_balls}</b>",
+        parse_mode="HTML"
+    )
+
+async def send_scoreboard_message(match, context):
+    await context.bot.send_message(
+        match.chat_id,
+        f"📊 <b>Score Update: {match.balls_done}/{match.spell_balls} balls completed.</b>",
+        parse_mode="HTML"
+    )
+
+async def finish_match(match, context):
+    if match.phase == "finished":
+        return
+    cancel_match_jobs(context, match.chat_id)
+    match.phase = "finished"
+    match.turn_id += 1
+    for uid, pending in list(PENDING_DM.items()):
+        if pending[0] == match.chat_id:
+            PENDING_DM.pop(uid, None)
+    await context.bot.send_message(
+        match.chat_id,
+        "🏁 <b>THE SOLO MATCH HAS ENDED!</b>\n\n"
+        f"📊 <b>Final Balls: {match.balls_done}/{match.spell_balls}</b>",
+        parse_mode="HTML"
+    )
+    await scoreboard_for_chat(match, context)
+    if match.pom_sent:
+        return
+    match.pom_sent = True
+    players = list(match.players.values())
+    if not players:
+        return
+    # Performance score: runs are primary; wickets add a meaningful bowling contribution.
+    pom = max(players, key=lambda p: (p.runs + p.wickets * 20, p.runs, p.wickets))
+    caption = (
+        "🏆 <b>PLAYER OF THE MATCH</b> 🏆\n\n"
+        f"🌟 <b>{player_mention(pom)} stole the show!</b>\n\n"
+        "🔥 <b>An outstanding performance that made the difference!</b>"
+    )
+    try:
+        photos = await context.bot.get_user_profile_photos(pom.user_id, limit=1)
+        if photos.total_count:
+            photo = photos.photos[0][-1]
+            await context.bot.send_photo(
+                match.chat_id, photo.file_id, caption=caption, parse_mode="HTML"
+            )
+        else:
+            await context.bot.send_message(match.chat_id, caption, parse_mode="HTML")
+    except Exception:
+        log.exception("Could not send Player of the Match profile photo")
+        await context.bot.send_message(match.chat_id, caption, parse_mode="HTML")
+
+async def scoreboard_for_chat(match, context):
+    players = sorted(match.players.values(), key=lambda p: (p.runs, p.wickets), reverse=True)
+    lines = [
+        f"<b>{i}.</b> {player_mention(p)} — <b>{p.runs} runs, {p.wickets} wickets</b>"
+        for i, p in enumerate(players, 1)
+    ]
+    await context.bot.send_message(
+        match.chat_id, "📊 <b>FINAL SCOREBOARD</b>\n\n" + ("\n".join(lines) or "No players."),
+        parse_mode="HTML"
+    )
+
+async def batting(update, context):
+    await select_role(update, context, "batter")
+
+async def bowling(update, context):
+    await select_role(update, context, "bowler")
+
+async def select_role(update, context, role):
+    match = get_match(update)
+    if not match or not is_host(match, update.effective_user.id):
+        await update.message.reply_text("<b>Only the host can select players.</b>", parse_mode="HTML")
+        return
+    if not context.args:
+        await update.message.reply_text(
+            f"<b>Usage: /{role} PLAYER_NUMBER</b>\nUse /teams to see lineup numbers.",
+            parse_mode="HTML"
+        )
+        return
+    try:
+        number = int(context.args[0])
+        player = list(match.players.values())[number-1]
+    except (ValueError, IndexError):
+        await update.message.reply_text("<b>Invalid player number. Check /teams.</b>", parse_mode="HTML")
+        return
+    if not player.active:
+        await update.message.reply_text("<b>That player is not currently active.</b>", parse_mode="HTML")
+        return
+    if role == "batter":
+        match.batter_id = player.user_id
     else:
-        runs=b
-        m.runs+=runs; batter.runs+=runs
-        key={0:"dot_ball_video",1:"one_video",2:"two_video",3:"three_video",4:"four_video",5:"five_video",6:"six_video"}[runs]
-        await send_media_or_text(context.bot,m.chat_id,key,f"{runs} run(s)! {batter.name} scored {runs}.")
-    await context.bot.send_message(m.chat_id,f"📊 Score: {m.runs}/{m.wickets} | Overs: {m.balls//6}.{m.balls%6}")
-    DM_PENDING.pop(m.batter_id,None); DM_PENDING.pop(m.bowler_id,None)
-    await choose_next_ball(m,context)
-async def finish_innings(m,context):
-    if m.mode!="team" or m.innings==2:
-        await end_match(m,context); return
-    m.target=m.runs+1; m.innings=2; m.runs=0; m.wickets=0; m.balls=0
-    m.batting_team,m.bowling_team=m.bowling_team,m.batting_team
-    m.batting_order=m.team_a[:] if m.batting_team=="A" else m.team_b[:]
-    m.bowling_order=m.team_b[:] if m.bowling_team=="B" else m.team_a[:]
-    m.batter_id=m.batting_order[0]; m.bowler_id=m.bowling_order[0]
-    await context.bot.send_message(m.chat_id,f"🔁 Innings 2! Target: {m.target}")
-    await choose_next_ball(m,context)
-async def end_match(m,context):
-    m.active=False; m.phase="finished"
-    scores=sorted(m.players.values(),key=lambda p:p.runs+p.wickets*20,reverse=True)
-    pom=scores[0] if scores else None
-    await send_media_or_text(context.bot,m.chat_id,"match_end_video","🏁 Match finished!")
-    if pom: await context.bot.send_message(m.chat_id,f"🏆 Player of the Match: {pom.name}\nRuns: {pom.runs} | Wickets: {pom.wickets}")
-    await context.bot.send_message(m.chat_id,f"Final score: {m.runs}/{m.wickets}")
-async def batting(update,context):
-    m=get_match(update)
-    if not m: await update.message.reply_text("No match."); return
-    if context.args:
-        await select_player(update,m,"batting",context.args[0]); return
-    ids=m.batting_order or (m.team_a if m.mode=="team" and m.batting_team=="A" else m.team_b if m.mode=="team" else list(m.players))
-    await update.message.reply_text("🏏 Batting squad:\n"+list_names(m,ids))
-async def bowling(update,context):
-    m=get_match(update)
-    if not m: await update.message.reply_text("No match."); return
-    if context.args:
-        await select_player(update,m,"bowling",context.args[0]); return
-    ids=m.bowling_order or (m.team_b if m.mode=="team" and m.bowling_team=="B" else m.team_a if m.mode=="team" else list(m.players))
-    await update.message.reply_text("🎯 Bowling squad:\n"+list_names(m,ids))
-async def select_player(update,m,role,arg):
-    if not is_staff(m,update.effective_user.id): await update.message.reply_text("Host/staff only."); return
-    try: n=int(arg)
-    except ValueError: await update.message.reply_text(f"Usage: /{role} NUMBER"); return
-    ids=m.batting_order if role=="batting" else m.bowling_order
-    if not 1<=n<=len(ids): await update.message.reply_text("Invalid player number."); return
-    if role=="batting": m.batter_id=ids[n-1]
-    else: m.bowler_id=ids[n-1]
-    await update.message.reply_text(f"✅ {m.players[ids[n-1]].name} selected for {role}.")
-async def shift(update,context):
-    m=get_match(update)
-    if not m or not is_staff(m,update.effective_user.id):
-        await update.message.reply_text("Host/staff only."); return
-    if len(context.args)<2:
-        await update.message.reply_text("Usage: /shift PLAYER_NUMBER TEAM_A_OR_B"); return
-    try: n=int(context.args[0]); team=context.args[1].upper()
-    except ValueError: await update.message.reply_text("Usage: /shift PLAYER_NUMBER A/B"); return
-    source=m.batting_order if n<=len(m.batting_order) else []
-    if team not in ("A","B") or not source: await update.message.reply_text("Invalid player/team."); return
-    uid=source[n-1]
-    for arr in (m.team_a,m.team_b):
-        if uid in arr: arr.remove(uid)
-    (m.team_a if team=="A" else m.team_b).append(uid)
-    await update.message.reply_text(f"Shifted {m.players[uid].name} to Team {team}.")
-async def rebat(update,context):
-    m=get_match(update)
-    if not m or not is_staff(m,update.effective_user.id):
-        await update.message.reply_text("Host/staff only."); return
-    if not context.args: await update.message.reply_text("Usage: /rebat PLAYER_NUMBER"); return
-    try:n=int(context.args[0]); uid=m.batting_order[n-1]
-    except (ValueError,IndexError): await update.message.reply_text("Invalid player number."); return
-    m.batter_id=uid; await update.message.reply_text(f"🔁 {m.players[uid].name} returns to bat.")
-async def add(update,context):
-    m=get_match(update)
-    if not m or not is_staff(m,update.effective_user.id):
-        await update.message.reply_text("Host/staff only."); return
-    if not update.message.reply_to_message or not update.message.reply_to_message.from_user or not context.args:
-        await update.message.reply_text("Reply to a player's message: /add A or /add B"); return
-    team=context.args[0].upper()
-    if team not in ("A","B"): await update.message.reply_text("Use /add A or /add B"); return
-    add_player(m,update.message.reply_to_message.from_user,team)
-    await update.message.reply_text(f"Added to Team {team}.")
-async def sudo(update,context):
-    if not is_owner(update.effective_user.id): return
-    target=update.message.reply_to_message.from_user.id if update.message.reply_to_message else (int(context.args[0]) if context.args and context.args[0].isdigit() else None)
-    if not target: await update.message.reply_text("Reply to a user or use /sudo USER_ID"); return
-    SUDOS.add(target); await update.message.reply_text(f"✅ {target} is now Sudo.")
-async def rmsudo(update,context):
-    if not is_owner(update.effective_user.id): return
-    target=update.message.reply_to_message.from_user.id if update.message.reply_to_message else (int(context.args[0]) if context.args and context.args[0].isdigit() else None)
-    if not target: await update.message.reply_text("Reply to a user or use /rmsudo USER_ID"); return
-    SUDOS.discard(target); await update.message.reply_text(f"Removed Sudo from {target}.")
-async def endmatch_cmd(update,context):
-    m=get_match(update)
-    if not m: await update.message.reply_text("No match."); return
-    uid=update.effective_user.id
-    if not is_staff(m,uid): await update.message.reply_text("Not authorized."); return
-    if uid in SUDOS and OWNER_ID in m.players:
-        await update.message.reply_text("Sudo cannot end a match when the bot owner is a participant."); return
-    await end_match(m,context)
-async def setmedia(update,context):
-    if not is_owner(update.effective_user.id): return
-    if not context.args or context.args[0] not in MEDIA_KEYS or not update.message.reply_to_message:
-        await update.message.reply_text("Reply to a photo/video with /setmedia KEY. Keys: "+", ".join(MEDIA_KEYS)); return
-    msg=update.message.reply_to_message
-    fid=msg.video.file_id if msg.video else msg.animation.file_id if msg.animation else msg.photo[-1].file_id if msg.photo else None
-    if not fid: await update.message.reply_text("Reply to a photo or video."); return
-    MEDIA[context.args[0]]=fid; save_media(MEDIA)
-    await update.message.reply_text(f"✅ Saved media key: {context.args[0]}")
-async def media(update,context):
-    await update.message.reply_text("Media keys:\n"+"\n".join(f"{k}: {'SET' if MEDIA.get(k) else 'not set'}" for k in MEDIA_KEYS))
-async def start(update,context):
-    if context.args and context.args[0].startswith("bowl_"):
-        await update.message.reply_text("Welcome! Use /play when it is your turn.")
+        match.bowler_id = player.user_id
+    await update.message.reply_text(
+        f"✅ <b>{player_mention(player)} selected as {role}.</b>", parse_mode="HTML"
+    )
+
+async def setmedia(update, context):
+    if OWNER_ID and update.effective_user.id != OWNER_ID:
+        await update.message.reply_text("<b>Only the bot owner can set global media.</b>", parse_mode="HTML")
+        return
+    if not context.args or context.args[0].lower() not in MEDIA_KEYS:
+        await update.message.reply_text(
+            "<b>Usage:</b> Reply to a photo/video/GIF with <code>/setmedia KEY</code>\n"
+            "<b>Keys:</b> " + ", ".join(MEDIA_KEYS),
+            parse_mode="HTML"
+        )
+        return
+    replied = update.message.reply_to_message
+    if not replied:
+        await update.message.reply_text("<b>Reply to a photo, video or GIF with /setmedia KEY.</b>", parse_mode="HTML")
+        return
+    if replied.photo:
+        item = {"kind": "photo", "file_id": replied.photo[-1].file_id}
+    elif replied.video:
+        item = {"kind": "video", "file_id": replied.video.file_id}
+    elif replied.animation:
+        item = {"kind": "animation", "file_id": replied.animation.file_id}
     else:
-        await update.message.reply_text("🏏 Spidey Cricket Bot ready! Add me to a group and use /Startcricket.")
-async def error_handler(update,context):
-    log.exception("Update failed",exc_info=context.error)
+        await update.message.reply_text("<b>Supported media: photo, video and GIF.</b>", parse_mode="HTML")
+        return
+    key = context.args[0].lower()
+    MEDIA[key] = item
+    save_media()
+    await update.message.reply_text(f"✅ <b>Global media saved for: {key}</b>", parse_mode="HTML")
+
+async def media(update, context):
+    rows = []
+    for key in MEDIA_KEYS:
+        rows.append(f"• <code>{key}</code> — {'✅ SET' if key in MEDIA else 'Not set'}")
+    await update.message.reply_text("<b>GLOBAL MEDIA KEYS</b>\n\n" + "\n".join(rows), parse_mode="HTML")
+
+async def start(update, context):
+    await update.message.reply_text(
+        "🏏 <b>Spidey Cricket Bot is ready!</b>\n"
+        "Add me to a group and use /startcricket there.\n"
+        "Players must open this bot and press Start before their bowling turn.",
+        parse_mode="HTML"
+    )
+
+async def help_cmd(update, context):
+    await update.message.reply_text(
+        "<b>SPIDEY CRICKET — SOLO COMMANDS</b>\n\n"
+        "/startcricket — Open Solo setup (group only)\n"
+        "/joinsolo — Join the queue / request mid-match entry\n"
+        "/leavesolo — Leave the open queue\n"
+        "/teams — Check Solo lineup\n"
+        "/forcestart — Host starts before queue timer ends\n"
+        "/rejoin — Request host approval after bowler timeout\n"
+        "/scoreboard — Check player scores\n"
+        "/batting N — Host selects batter\n"
+        "/bowling N — Host selects bowler\n"
+        "/setmedia KEY — Set global media (owner)\n"
+        "/media — Show media key status\n"
+        "/endmatch — End the match (host/owner)\n\n"
+        "<b>Media keys:</b> " + ", ".join(MEDIA_KEYS),
+        parse_mode="HTML"
+    )
+
+async def endmatch(update, context):
+    match = get_match(update)
+    if not match:
+        await update.message.reply_text("<b>No match found.</b>", parse_mode="HTML")
+        return
+    if not is_host(match, update.effective_user.id):
+        await update.message.reply_text("<b>Only the host can end this match.</b>", parse_mode="HTML")
+        return
+    await finish_match(match, context)
+
+async def error_handler(update, context):
+    log.exception("Unhandled Telegram update error", exc_info=context.error)
 
 def build_app():
-    app=Application.builder().token(TOKEN).build()
-    handlers=[
-        CommandHandler("start",start),CommandHandler("Startcricket",startcricket),
-        CommandHandler("joinsolo",joinsolo),CommandHandler("leavesolo",leavesolo),
-        CommandHandler("teams",teams),CommandHandler("startsolo",startsolo),
-        CommandHandler("jointeama",jointeama),CommandHandler("jointeamb",jointeamb),
-        CommandHandler("play",play),CommandHandler("batting",batting),CommandHandler("bowling",bowling),
-        CommandHandler("shift",shift),CommandHandler("rebat",rebat),CommandHandler("add",add),
-        CommandHandler("sudo",sudo),CommandHandler("rmsudo",rmsudo),
-        CommandHandler("endmatch",endmatch_cmd),CommandHandler("setmedia",setmedia),CommandHandler("media",media),
-        CallbackQueryHandler(mode_callback,pattern=r"^mode:"),
-        CallbackQueryHandler(captain_callback,pattern=r"^cap:"),
-        CallbackQueryHandler(toss_callback,pattern=r"^toss_(call|result):"),
-        CallbackQueryHandler(toss_decision,pattern=r"^toss_decision:"),
-        CallbackQueryHandler(ball_callback,pattern=r"^ball:"),
-    ]
-    for h in handlers: app.add_handler(h)
+    app = Application.builder().token(BOT_TOKEN).defaults(
+        Defaults(parse_mode="HTML")
+    ).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("startcricket", startcricket))
+    app.add_handler(CommandHandler("joinsolo", joinsolo))
+    app.add_handler(CommandHandler("leavesolo", leavesolo))
+    app.add_handler(CommandHandler("teams", teams))
+    app.add_handler(CommandHandler("forcestart", forcestart))
+    app.add_handler(CommandHandler("rejoin", rejoin))
+    app.add_handler(CommandHandler("scoreboard", scoreboard))
+    app.add_handler(CommandHandler("batting", batting))
+    app.add_handler(CommandHandler("bowling", bowling))
+    app.add_handler(CommandHandler("setmedia", setmedia))
+    app.add_handler(CommandHandler("media", media))
+    app.add_handler(CommandHandler("endmatch", endmatch))
+
+    app.add_handler(CallbackQueryHandler(spell_callback, pattern=r"^spell:"))
+    app.add_handler(CallbackQueryHandler(bowl_callback, pattern=r"^bowl:"))
+    app.add_handler(CallbackQueryHandler(bat_callback, pattern=r"^bat:"))
+    app.add_handler(CallbackQueryHandler(join_request_callback, pattern=r"^(joinaccept|joindeny):"))
     app.add_error_handler(error_handler)
     return app
 
@@ -469,9 +900,9 @@ async def run_bot():
         await app.shutdown()
 
 def main():
-    if not TOKEN:
-        raise SystemExit("BOT_TOKEN missing. Set it in .env or environment variables.")
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN is missing. Add it to your hosting environment variables.")
     asyncio.run(run_bot())
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()
