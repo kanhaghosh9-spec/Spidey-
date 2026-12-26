@@ -239,10 +239,8 @@ async def startcricket(update: Update, context: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("🏏 6 BALL SPELL", callback_data=f"spell:6:{user.id}")
     ]]
     await update.message.reply_text(
-        f"⚡ <b>THE SOLO BATTLE IS ON!</b>\n\n"
-        f"👤 {mention(user.id, user.full_name)} is ready to take on the pitch!\n"
-        f"🔥 Let the innings begin!\n\n"
-        f"<b>Choose your spell:</b>",
+        "🏏 <b>SPIDEY CRICKET BOT • SOLO MATCH SETUP</b>\n\n"
+        "🎯 <b>Choose delivery format:</b>",
         reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
     )
 
