@@ -1,3 +1,4 @@
+
 import os
 import json
 import html
@@ -96,6 +97,7 @@ class Player:
     runs: int = 0
     wickets: int = 0
     outs: int = 0
+    balls_faced: int = 0
     active: bool = True
     joined_order: int = 0
 
@@ -115,6 +117,12 @@ class Match:
     turn_id: int = 0
     pom_sent: bool = False
     queue_message_id: Optional[int] = None
+    batter_prompt_id: Optional[int] = None
+    over_runs: int = 0
+    over_wickets: int = 0
+    over_ball_scores: list = field(default_factory=list)
+    over_bowler_id: Optional[int] = None
+    over_batter_id: Optional[int] = None
 
 def esc(value):
     return html.escape(str(value or ""), quote=False)
@@ -352,6 +360,8 @@ async def start_match(match, context):
     roster = list(match.players.keys())
     match.batter_id = roster[0]
     match.bowler_id = roster[1]
+    match.over_batter_id = match.batter_id
+    match.over_bowler_id = match.bowler_id
     await send_media(
         context.bot, match.chat_id, "solo",
         "⚡ <b>THE SOLO BATTLE IS ON!</b>\n\n"
@@ -386,6 +396,7 @@ async def begin_ball(match, context):
     batter = match.players[match.batter_id]
     bowler = match.players[match.bowler_id]
     match.delivery = None
+    match.batter_prompt_id = None
     match.phase = "bowler"
     turn = schedule_countdown(context, match, "bowler")
 
@@ -408,7 +419,7 @@ async def begin_ball(match, context):
         await context.bot.send_message(
             bowler.user_id,
             f"🥎 <b>Your delivery, {esc(bowler.name)}!</b>\n\n"
-            "<b>Choose your number (1–6):</b>",
+            "<b>Choose your delivery (1–6) using the buttons OR type a number in this chat.</b>",
             reply_markup=dm_keyboard, parse_mode="HTML"
         )
     except Exception:
@@ -462,15 +473,12 @@ async def ask_batter(match, context):
         f"🏏 <b>{mention(batter.user_id, batter.name)}, you're on strike!</b>\n"
         "🎯 <b>Pick your shot — send a number (1–6)!</b>"
     )
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(str(n), callback_data=f"bat:{match.chat_id}:{turn}:{n}") for n in range(1,4)],
-        [InlineKeyboardButton(str(n), callback_data=f"bat:{match.chat_id}:{turn}:{n}") for n in range(4,7)]
-    ])
-    await context.bot.send_message(
+    prompt = await context.bot.send_message(
         match.chat_id,
-        f"🏏 <b>{mention(batter.user_id, batter.name)}, choose your shot (1–6):</b>",
-        reply_markup=keyboard, parse_mode="HTML"
+        f"🏏 <b>{mention(batter.user_id, batter.name)}, reply to THIS message with your shot (1–6):</b>",
+        parse_mode="HTML"
     )
+    match.batter_prompt_id = prompt.message_id
 
 async def bat_callback(update, context):
     query = update.callback_query
@@ -499,9 +507,16 @@ async def resolve_ball(match, context, shot):
     bowler = match.players[match.bowler_id]
     delivery = match.delivery
     match.balls_done += 1
+    batter.balls_faced += 1
+    if match.over_bowler_id is None:
+        match.over_bowler_id = bowler.user_id
+    if match.over_batter_id is None:
+        match.over_batter_id = batter.user_id
     if shot == delivery:
         batter.outs += 1
         bowler.wickets += 1
+        match.over_wickets += 1
+        match.over_ball_scores.append("W")
         wicket_text = (
             f"🏏 <b>Batter's Shot: {shot}</b>\n"
             f"🥎 <b>Bowler's Delivery: {delivery}</b>\n\n"
@@ -518,6 +533,8 @@ async def resolve_ball(match, context, shot):
         match.batter_id = next_batter
     else:
         batter.runs += shot
+        match.over_runs += shot
+        match.over_ball_scores.append(str(shot))
         key = f"{shot}run" if shot == 1 else f"{shot}runs"
         commentary = random.choice(RUN_COMMENTARY[shot])
         text = (
@@ -527,7 +544,6 @@ async def resolve_ball(match, context, shot):
         )
         await send_media(context.bot, match.chat_id, key, text)
 
-    await send_scoreboard_message(match, context)
     # Rotate the bowler to the next active player who is not the batter.
     active_ids = [p.user_id for p in match.players.values() if p.active]
     if match.batter_id is None:
@@ -538,7 +554,60 @@ async def resolve_ball(match, context, shot):
         current_index = active_ids.index(match.bowler_id) if match.bowler_id in active_ids else -1
         ordered = active_ids[current_index+1:] + active_ids[:current_index+1]
         match.bowler_id = next((uid for uid in ordered if uid in candidates), candidates[0])
+    match.phase = "live"
     await begin_ball(match, context)
+
+async def text_number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or not (msg.text or "").strip():
+        return
+    raw = msg.text.strip()
+    if not raw.isdigit() or not 1 <= int(raw) <= 6:
+        return
+    number = int(raw)
+
+    # Bowler can type a delivery number in the bot's private chat.
+    if update.effective_chat.type == ChatType.PRIVATE:
+        pending = PENDING_DM.get(user.id)
+        if not pending:
+            return
+        chat_id, match_code, turn = pending
+        match = MATCHES.get(chat_id)
+        if not match or match.code != match_code or match.phase != "bowler" or match.turn_id != turn:
+            PENDING_DM.pop(user.id, None)
+            await msg.reply_text("<b>This bowling turn has expired.</b>", parse_mode="HTML")
+            return
+        if user.id != match.bowler_id:
+            return
+        await accept_delivery(match, context, user.id, number, source_message=msg)
+        return
+
+    # Batter must reply to the active shot prompt with a number.
+    if update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        match = MATCHES.get(update.effective_chat.id)
+        if not match or match.phase != "batter" or user.id != match.batter_id:
+            return
+        if not msg.reply_to_message or msg.reply_to_message.message_id != match.batter_prompt_id:
+            return
+        cancel_match_jobs(context, match.chat_id)
+        match.batter_prompt_id = None
+        await resolve_ball(match, context, number)
+
+async def accept_delivery(match, context, user_id, number, source_message=None):
+    if match.phase != "bowler" or user_id != match.bowler_id:
+        return
+    cancel_match_jobs(context, match.chat_id)
+    match.delivery = number
+    PENDING_DM.pop(user_id, None)
+    if source_message:
+        await source_message.reply_text(
+            f"🥎 <b>Delivery selected: {number}. Sent to the group.</b>", parse_mode="HTML"
+        )
+    await context.bot.send_message(
+        match.chat_id, f"🥎 <b>Bowler's Delivery: {number}</b>", parse_mode="HTML"
+    )
+    await ask_batter(match, context)
 
 async def handle_batter_timeout(match, context):
     batter = match.players.get(match.batter_id)
@@ -546,6 +615,10 @@ async def handle_batter_timeout(match, context):
         await finish_match(match, context)
         return
     batter.outs += 1
+    batter.balls_faced += 1
+    match.balls_done += 1
+    match.over_wickets += 1
+    match.over_ball_scores.append("W")
     batter.active = False
     await context.bot.send_message(
         match.chat_id,
@@ -560,6 +633,7 @@ async def handle_batter_timeout(match, context):
     if not next_batter:
         await finish_match(match, context)
         return
+    match.phase = "live"
     await begin_ball(match, context)
 
 async def handle_bowler_timeout(match, context):
@@ -583,6 +657,7 @@ async def handle_bowler_timeout(match, context):
         await finish_match(match, context)
         return
     match.bowler_id = next_bowler
+    match.phase = "live"
     await begin_ball(match, context)
 
 async def create_join_request(update, context, match, rejoin=False):
@@ -681,10 +756,32 @@ async def scoreboard(update, context):
         parse_mode="HTML"
     )
 
-async def send_scoreboard_message(match, context):
+async def send_over_summary(match, context):
+    bowler = match.players.get(match.over_bowler_id) if match.over_bowler_id else None
+    batter = match.players.get(match.over_batter_id) if match.over_batter_id else None
+    if not bowler:
+        bowler = match.players.get(match.bowler_id)
+    if not batter:
+        batter = match.players.get(match.batter_id)
+    balls = match.over_ball_scores or []
+    ball_text = " • ".join(str(x) for x in balls) if balls else "—"
+    sr = (batter.runs / batter.balls_faced * 100) if batter and batter.balls_faced else 0.0
+    bowler_name = player_mention(bowler) if bowler else "Unknown"
+    batter_line = (
+        f"🏏 {player_mention(batter)}: {batter.runs} ({batter.balls_faced}) • SR {sr:.1f}"
+        if batter else "🏏 No batter data"
+    )
     await context.bot.send_message(
         match.chat_id,
-        f"📊 <b>Score Update: {match.balls_done}/{match.spell_balls} balls completed.</b>",
+        "🏁 <b>OVER COMPLETED!</b>\n\n"
+        f"🎾 {bowler_name} vs {player_mention(batter) if batter else '—'}\n\n"
+        "📊 <b>OVER SCORECARD</b>\n"
+        f"├ Bowler: {esc(bowler.name) if bowler else '—'}\n"
+        f"├ Runs: {match.over_runs} R\n"
+        f"├ Wickets: {match.over_wickets} W\n"
+        f"└ Ball-by-Ball: [ {ball_text} ]\n\n"
+        "👉🏻 <b>ON BATTING</b>\n"
+        f"└ {batter_line}",
         parse_mode="HTML"
     )
 
@@ -694,6 +791,9 @@ async def finish_match(match, context):
     cancel_match_jobs(context, match.chat_id)
     match.phase = "finished"
     match.turn_id += 1
+    if match.over_ball_scores:
+        await send_over_summary(match, context)
+        match.over_ball_scores.clear()
     for uid, pending in list(PENDING_DM.items()):
         if pending[0] == match.chat_id:
             PENDING_DM.pop(uid, None)
@@ -832,7 +932,7 @@ async def help_cmd(update, context):
         "/bowling N — Host selects bowler\n"
         "/setmedia KEY — Set global media (owner)\n"
         "/media — Show media key status\n"
-        "/endmatch — End the match (host/owner)\n\n"
+        "/endmatch or /Endmatch — End the match (host/owner)\n\n"
         "<b>Media keys:</b> " + ", ".join(MEDIA_KEYS),
         parse_mode="HTML"
     )
@@ -869,6 +969,8 @@ def build_app():
     app.add_handler(CommandHandler("setmedia", setmedia))
     app.add_handler(CommandHandler("media", media))
     app.add_handler(CommandHandler("endmatch", endmatch))
+    app.add_handler(MessageHandler(filters.Regex(r"(?i)^/Endmatch(?:@\w+)?(?:\s|$)"), endmatch), group=1)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_number_handler))
 
     app.add_handler(CallbackQueryHandler(spell_callback, pattern=r"^spell:"))
     app.add_handler(CallbackQueryHandler(bowl_callback, pattern=r"^bowl:"))
