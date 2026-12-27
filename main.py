@@ -1,3 +1,4 @@
+
 import os
 import json
 import html
@@ -631,20 +632,20 @@ async def begin_ball(match, context):
 
     bot_link = "https://t.me/" + (BOT_USERNAME or "SpideyCricketBot")
     dm_button = InlineKeyboardMarkup([[InlineKeyboardButton("📩 OPEN BOT DM", url=bot_link)]])
-    # Always send a plain group prompt for EVERY new ball. Do not rely on the
-    # optional runup media caption, which may be missed when media delivery fails.
-    await context.bot.send_message(
-        match.chat_id,
-        "🎯 <b>NEXT DELIVERY — BOWLER'S TURN!</b>\n\n"
+    # Restore the classic match-status style: run-up GIF/photo with the
+    # delivery status as its caption and the OPEN BOT DM button underneath.
+    status_caption = (
+        "📡 <b>MATCH STATUS</b>\n\n"
         f"🏏 <b>On Strike: {player_mention(batter)} ({batter.runs} off {batter.balls_faced})</b>\n"
-        f"🥎 <b>Bowler: {player_mention(bowler)} (Over: {match.overs_completed}.{len(match.over_ball_scores)})</b>\n\n"
-        f"⚡ <b>{player_mention(bowler)}, choose your next delivery (1–6) in the bot DM.</b>",
-        reply_markup=dm_button, parse_mode="HTML"
+        f"🎯 <b>Bowling: {player_mention(bowler)} (Over: {match.overs_completed}.{len(match.over_ball_scores)})</b>\n\n"
+        f"⚡ <b>{player_mention(bowler)}, your next delivery is waiting!</b>\n"
+        "📩 <b>Head to your DM and make your move!</b>\n"
+        "🥎"
     )
-    # Keep the configured run-up media as a separate visual, not as the only
-    # carrier of the bowling prompt.
-    if MEDIA.get("runup"):
-        await send_media(context.bot, match.chat_id, "runup", "🏃 <b>Bowler is preparing the next delivery!</b>")
+    await send_media(
+        context.bot, match.chat_id, "runup", status_caption,
+        reply_markup=dm_button
+    )
     dm_keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(str(n), callback_data=f"bowl:{match.chat_id}:{turn}:{n}")
         for n in range(1,4)
