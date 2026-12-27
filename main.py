@@ -11,7 +11,7 @@ from typing import Optional
 from PIL import Image, ImageDraw, ImageFont
 
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.constants import ChatType
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, MessageHandler,
@@ -23,10 +23,14 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 MEDIA_FILE = "media_keys.json"
+BOT_PLAYER_ID = -987654321
+BOT_PLAYER_NAME = "Pyara Makda"
+LOBBY_TEMPLATE = "spidey_solo_lobby_template.png"
+POM_TEMPLATE = "spidey_pom_template.png"
 
 MEDIA_KEYS = [
     "solo", "runup", "stance", "1run", "2runs", "3runs",
-    "4runs", "5runs", "6runs", "wicket", "duck", "new_batter"
+    "4runs", "5runs", "6runs", "wicket", "duck", "new_batter", "50", "100"
 ]
 
 RUN_COMMENTARY = {
@@ -105,6 +109,8 @@ class Player:
     batting_done: bool = False
     active: bool = True
     joined_order: int = 0
+    runs_conceded: int = 0
+    balls_bowled: int = 0
 
 @dataclass
 class Match:
@@ -133,6 +139,7 @@ class Match:
     over_summary_suppressed: bool = False
     last_bowler_id: Optional[int] = None
     overs_completed: int = 0
+    queue_remaining: int = 50
 
 def esc(value):
     return html.escape(str(value or ""), quote=False)
@@ -148,6 +155,8 @@ def get_match(update):
     return MATCHES.get(chat.id) if chat else None
 
 def player_mention(player):
+    if player.user_id == BOT_PLAYER_ID:
+        return f"<b>{esc(player.name)}</b> 🤖"
     return mention(player.user_id, player.name)
 
 def chat_message_link(chat_id, message_id):
@@ -179,6 +188,21 @@ async def send_media(bot, chat_id, key, caption, reply_markup=None, reply_to_mes
         return await bot.send_message(chat_id, caption, parse_mode="HTML",
                                       reply_to_message_id=reply_to_message_id)
 
+async def check_batting_milestone(match, player, previous_runs, context):
+    """Announce each 50/100 milestone once when a batter crosses it."""
+    for milestone, key, title, line in (
+        (50, "50", "HALF-CENTURY!", "WHAT A BRILLIANT HALF-CENTURY!"),
+        (100, "100", "CENTURY!", "A MAGNIFICENT HUNDRED!"),
+    ):
+        if previous_runs < milestone <= player.runs:
+            await send_media(
+                context.bot, match.chat_id, key,
+                f"🏏 <b>{title}</b> 🏏\n\n"
+                f"🌟 {player_mention(player)} has reached <b>{milestone} RUNS</b>!\n"
+                f"🔥 <b>{line}</b>\n\n"
+                f"📊 Score: <b>{player.runs} ({player.balls_faced})</b>"
+            )
+
 async def safe_delete(bot, chat_id, message_id):
     try:
         await bot.delete_message(chat_id, message_id)
@@ -206,21 +230,145 @@ def cancel_match_jobs(context, chat_id):
         if job.name and job.name.startswith(f"spidey-{chat_id}-"):
             job.schedule_removal()
 
+def _font(size, bold=True):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    ]
+    for name in candidates:
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+def make_lobby_image(players, remaining):
+    """Render live player/time values over the approved SOLO lobby artwork."""
+    try:
+        img = Image.open(LOBBY_TEMPLATE).convert("RGB")
+    except OSError:
+        img = Image.new("RGB", (1536, 1024), (248, 248, 250))
+    d = ImageDraw.Draw(img)
+    # Erase only the baked-in placeholder values; retain the original icons and labels.
+    d.rounded_rectangle((218, 510, 450, 565), radius=10, fill=(255, 255, 255))
+    d.rounded_rectangle((590, 510, 810, 565), radius=10, fill=(255, 255, 255))
+    f = _font(34, True)
+    d.text((238, 511), str(players), font=f, fill=(205, 0, 35), stroke_width=0)
+    d.text((610, 511), f"{remaining}s", font=f, fill=(205, 0, 35), stroke_width=0)
+    out = io.BytesIO()
+    img.save(out, "PNG", optimize=True)
+    out.seek(0)
+    out.name = "spidey_solo_lobby.png"
+    return out
+
+def lobby_caption(match, remaining):
+    return (
+        "🏏 <b>SOLO MATCH — JOINING LOBBY</b>\n\n"
+        "⚡ A new cricket battle is waiting for you!\n\n"
+        f"👥 Players Joined: {len(match.players)}\n"
+        f"⏳ Time Remaining: {remaining}s\n\n"
+        "➕  /joinsolo — Join the match\n"
+        "➖  /leavesolo — Leave the match\n"
+        "👥  /teams — View joined players\n"
+        "🚀  /forcestart — Start the match early (Host only)\n\n"
+        "🔥 Join before the countdown ends!\n"
+        "🏆 Get ready for the ultimate SOLO showdown!"
+    )
+
+async def refresh_lobby_message(context, match):
+    if not match.queue_message_id or match.phase != "joining":
+        return
+    try:
+        media=InputMediaPhoto(make_lobby_image(len(match.players), match.queue_remaining),
+                              caption=lobby_caption(match, match.queue_remaining), parse_mode="HTML")
+        await context.bot.edit_message_media(chat_id=match.chat_id, message_id=match.queue_message_id, media=media)
+    except Exception:
+        log.exception("Could not refresh SOLO lobby")
+
+def make_pom_image(player, batting, bowling, profile_bytes=None):
+    """Create POTM artwork with the winner's rectangular profile crop and live stats."""
+    try:
+        img = Image.open(POM_TEMPLATE).convert("RGB")
+    except OSError:
+        img = Image.new("RGB", (1536, 1024), (250, 250, 250))
+    d = ImageDraw.Draw(img)
+    # Replace the circular sample portrait with the requested rounded-rectangle crop.
+    frame = (850, 82, 1300, 520)
+    d.rounded_rectangle(frame, radius=54, fill=(255, 255, 255), outline=(205, 0, 35), width=13)
+    if profile_bytes:
+        try:
+            photo = Image.open(io.BytesIO(profile_bytes)).convert("RGB")
+            x1, y1, x2, y2 = frame[0]+15, frame[1]+15, frame[2]-15, frame[3]-15
+            tw, th = x2-x1, y2-y1
+            scale = max(tw/photo.width, th/photo.height)
+            nw, nh = int(photo.width*scale), int(photo.height*scale)
+            photo = photo.resize((nw, nh), Image.Resampling.LANCZOS)
+            left=(nw-tw)//2; top=(nh-th)//2
+            photo=photo.crop((left, top, left+tw, top+th))
+            mask=Image.new("L", (tw, th), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0,0,tw-1,th-1), radius=42, fill=255)
+            img.paste(photo, (x1,y1), mask)
+            d=ImageDraw.Draw(img)
+            d.rounded_rectangle(frame, radius=54, outline=(205,0,35), width=13)
+        except Exception:
+            pass
+    # Replace baked-in sample name and stat figures with actual match values.
+    d.rounded_rectangle((850, 500, 1315, 590), radius=28, fill=(205, 0, 35), outline=(255,255,255), width=5)
+    d.text((885, 518), player.name[:22], font=_font(42, True), fill=(255,255,255))
+    d.rounded_rectangle((55, 495, 805, 650), radius=34, fill=(255,255,255), outline=(220,35,65), width=5)
+    d.text((100, 515), "BATTING", font=_font(27, True), fill=(20,20,24))
+    d.text((100, 558), batting, font=_font(43, True), fill=(205,0,35))
+    d.line((420, 520, 420, 625), fill=(210,20,50), width=5)
+    d.text((465, 515), "BOWLING", font=_font(27, True), fill=(20,20,24))
+    d.text((465, 558), bowling, font=_font(38, True), fill=(205,0,35))
+    # Replace the sample strapline with the approved slogan.
+    d.rounded_rectangle((185, 420, 810, 485), radius=18, fill=(255,255,255))
+    d.text((210, 433), "PERFORMANCE THAT SPEAKS.", font=_font(31, True), fill=(20,20,24))
+    out=io.BytesIO(); img.save(out, "PNG", optimize=True); out.seek(0)
+    out.name="spidey_player_of_match.png"
+    return out
+
+def add_bot_opponent(match):
+    if len(match.players) == 1 and BOT_PLAYER_ID not in match.players:
+        match.players[BOT_PLAYER_ID] = Player(
+            user_id=BOT_PLAYER_ID, name=BOT_PLAYER_NAME,
+            joined_order=max([p.joined_order for p in match.players.values()] + [0]) + 1
+        )
+        return True
+    return False
+
+async def lobby_update_job(context):
+    data=context.job.data
+    match=MATCHES.get(data["chat_id"])
+    if not match or match.phase != "joining" or match.turn_id != data["token"]:
+        return
+    remaining=max(0, 50-data["elapsed"])
+    match.queue_remaining=remaining
+    await refresh_lobby_message(context, match)
+
+
 def schedule_countdown(context, match, phase):
-    """50 seconds total; reminders at 30, 15 and 5 seconds remaining."""
+    """Schedule 50-second turns; SOLO lobby artwork refreshes every 10 seconds."""
     chat_id = match.chat_id
     match.turn_id += 1
     token = match.turn_id
-    for remaining in (30, 15, 5):
-        context.job_queue.run_once(
-            reminder_job,
-            50 - remaining,
-            data={"chat_id": chat_id, "token": token, "remaining": remaining, "phase": phase},
-            name=f"spidey-{chat_id}-rem-{token}-{remaining}"
-        )
+    if phase == "joining":
+        match.queue_remaining = 50
+        for elapsed in (10, 20, 30, 40, 50):
+            context.job_queue.run_once(
+                lobby_update_job, elapsed,
+                data={"chat_id": chat_id, "token": token, "elapsed": elapsed},
+                name=f"spidey-{chat_id}-lobby-{token}-{elapsed}"
+            )
+    else:
+        for remaining in (30, 15, 5):
+            context.job_queue.run_once(
+                reminder_job, 50 - remaining,
+                data={"chat_id": chat_id, "token": token, "remaining": remaining, "phase": phase},
+                name=f"spidey-{chat_id}-rem-{token}-{remaining}"
+            )
     context.job_queue.run_once(
-        timeout_job,
-        50,
+        timeout_job, 50,
         data={"chat_id": chat_id, "token": token, "phase": phase},
         name=f"spidey-{chat_id}-timeout-{token}"
     )
@@ -297,14 +445,10 @@ async def spell_callback(update, context):
         spell_balls=spell, code=f"{chat_id}-{user.id}-{query.message.message_id}"
     )
     MATCHES[chat_id] = match
-    await query.edit_message_text(
-        f"🏏 <b>SOLO QUEUE IS OPEN!</b>\n\n"
-        f"⏱️ Players have <b>50 seconds</b> to join.\n"
-        f"Use /joinsolo to join and /leavesolo to leave.\n"
-        f"Host can use /forcestart to begin early.\n\n"
-        f"📋 Use /teams to check the lineup.",
-        parse_mode="HTML"
-    )
+    await query.edit_message_text("🏏 <b>SOLO MATCH QUEUE IS OPEN!</b>", parse_mode="HTML")
+    caption=lobby_caption(match, 50)
+    photo=await context.bot.send_photo(query.message.chat_id, photo=make_lobby_image(0,50), caption=caption, parse_mode="HTML")
+    match.queue_message_id=photo.message_id
     schedule_countdown(context, match, "joining")
 
 async def joinsolo(update, context):
@@ -328,6 +472,7 @@ async def joinsolo(update, context):
         f"🏏 <b>{mention(user.id, user.full_name)} just joined SOLO! Total Players: {total}</b>",
         parse_mode="HTML"
     )
+    await refresh_lobby_message(context, match)
 
 async def join_command(update, context):
     """Alias: /join joins the opening queue or requests mid-match entry."""
@@ -342,6 +487,7 @@ async def leavesolo(update, context):
         return
     match.players.pop(uid, None)
     await update.message.reply_text("<b>👋 You left the SOLO queue.</b>", parse_mode="HTML")
+    await refresh_lobby_message(context, match)
 
 async def teams(update, context):
     match = get_match(update)
@@ -370,21 +516,31 @@ async def forcestart(update, context):
     if not is_host(match, update.effective_user.id):
         await update.message.reply_text("<b>Only the host can use /forcestart.</b>", parse_mode="HTML")
         return
+    if not match.players:
+        await update.message.reply_text("<b>At least one human player must join first.</b>", parse_mode="HTML")
+        return
     cancel_match_jobs(context, match.chat_id)
+    add_bot_opponent(match)
     await start_match(match, context)
 
 async def start_match(match, context):
     if match.phase != "joining":
         return
-    if len(match.players) < 2:
+    if len(match.players) == 1:
+        add_bot_opponent(match)
+    if not match.players:
         await context.bot.send_message(
             match.chat_id,
-            "<b>At least 2 players are needed to start SOLO. The queue remains open; host can use /forcestart after more players join.</b>",
+            "<b>At least one player must join the SOLO queue. The queue remains open.</b>",
             parse_mode="HTML"
         )
-        # Restart a fresh 50-second queue window.
+        # Restart a fresh 50-second queue window and refresh the same lobby card.
         schedule_countdown(context, match, "joining")
+        await refresh_lobby_message(context, match)
         return
+    if match.queue_message_id:
+        await safe_delete(context.bot, match.chat_id, match.queue_message_id)
+        match.queue_message_id = None
     match.phase = "live"
     roster = list(match.players.keys())
     match.batter_id = roster[0]
@@ -458,6 +614,11 @@ async def begin_ball(match, context):
     turn = schedule_countdown(context, match, "bowler")
 
     # Clear stale DM assignments and set current bowler.
+    if bowler.user_id == BOT_PLAYER_ID:
+        match.delivery = random.randint(1, 6)
+        await context.bot.send_message(match.chat_id, "🤖 <b>Pyara Makda is preparing the delivery...</b>", parse_mode="HTML")
+        await ask_batter(match, context)
+        return
     PENDING_DM[bowler.user_id] = (match.chat_id, match.code, turn)
 
     bot_link = "https://t.me/" + (BOT_USERNAME or "SpideyCricketBot")
@@ -467,7 +628,7 @@ async def begin_ball(match, context):
         "📡 <b>MATCH STATUS</b>\n\n"
         f"🏏 <b>On Strike: {esc(batter.name)} ({batter.runs} off {batter.balls_faced})</b>\n"
         f"🎯 <b>Bowling: {esc(bowler.name)} (Over: {match.overs_completed}.{len(match.over_ball_scores)})</b>\n\n"
-        f"⚡ <b>{mention(bowler.user_id, bowler.name)}, your next delivery is waiting!</b>\n"
+        f"⚡ <b>{player_mention(bowler)}, your next delivery is waiting!</b>\n"
         "📩 <b>Head to your DM and make your move! 🥎</b>",
         reply_markup=dm_button
     )
@@ -491,7 +652,7 @@ async def begin_ball(match, context):
     except Exception:
         await context.bot.send_message(
             match.chat_id,
-            f"⚠️ <b>{mention(bowler.user_id, bowler.name)}, please open the bot DM and press Start, then use /rejoin if needed.</b>",
+            f"⚠️ <b>{player_mention(bowler)}, please open the bot DM and press Start, then use /rejoin if needed.</b>",
             parse_mode="HTML"
         )
 
@@ -522,16 +683,22 @@ async def ask_batter(match, context, bowler_confirmation=None):
         return
     batter = match.players[match.batter_id]
     match.phase = "batter"
-    schedule_countdown(context, match, "batter")
+    turn = schedule_countdown(context, match, "batter")
     prompt = await send_media(
         context.bot, match.chat_id, "stance",
         "🚨 <b>DELIVERY INCOMING! 🥎</b>\n\n"
-        f"🏏 <b>{mention(batter.user_id, batter.name)}, you're on strike!</b>\n"
+        f"🏏 <b>{player_mention(batter)}, you're on strike!</b>\n"
         "🎯 <b>Pick your shot — send a number (1–6)!</b>"
     )
     match.batter_prompt_id = prompt.message_id if prompt else None
+    if batter.user_id == BOT_PLAYER_ID:
+        context.job_queue.run_once(
+            bot_batting_job, 2,
+            data={"chat_id": match.chat_id, "token": turn},
+            name=f"spidey-{match.chat_id}-botbat-{turn}"
+        )
 
-    if prompt:
+    if prompt and match.bowler_id != BOT_PLAYER_ID:
         link = chat_message_link(match.chat_id, prompt.message_id)
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton("↩️ BACK TO GROUP", url=link)
@@ -552,6 +719,16 @@ async def ask_batter(match, context, bowler_confirmation=None):
                 )
         except Exception:
             log.exception("Could not send Back to Group delivery confirmation")
+
+async def bot_batting_job(context):
+    data=context.job.data
+    match=MATCHES.get(data["chat_id"])
+    if not match or match.phase != "batter" or match.turn_id != data["token"] or match.batter_id != BOT_PLAYER_ID:
+        return
+    shot=random.choices([1,2,3,4,5,6], weights=[12,10,3,22,3,20])[0]
+    await context.bot.send_message(match.chat_id, f"🤖 <b>Pyara Makda plays {shot}!</b>", parse_mode="HTML")
+    cancel_match_jobs(context, match.chat_id)
+    await resolve_ball(match, context, shot)
 
 async def bat_callback(update, context):
     query = update.callback_query
@@ -581,6 +758,7 @@ async def resolve_ball(match, context, shot, shot_message=None):
     delivery = match.delivery
     match.balls_done += 1
     batter.balls_faced += 1
+    bowler.balls_bowled += 1
     remember_over_batter(match, batter.user_id)
     if match.over_bowler_id is None:
         match.over_bowler_id = bowler.user_id
@@ -627,7 +805,9 @@ async def resolve_ball(match, context, shot, shot_message=None):
             )
             await send_media(context.bot, match.chat_id, "new_batter", new_batter_caption)
     else:
+        previous_runs = batter.runs
         batter.runs += shot
+        bowler.runs_conceded += shot
         if shot == 4:
             batter.fours += 1
         elif shot == 6:
@@ -645,6 +825,7 @@ async def resolve_ball(match, context, shot, shot_message=None):
         )
         await send_media(context.bot, match.chat_id, key, text,
                          reply_to_message_id=(shot_message.message_id if shot_message else None))
+        await check_batting_milestone(match, batter, previous_runs, context)
 
     if match.batter_id is None or match.bowler_id is None:
         await finish_match(match, context)
@@ -738,6 +919,8 @@ async def handle_batter_timeout(match, context):
     match.over_wicket_ids.append(batter.user_id)
     remember_over_batter(match, batter.user_id)
     previous_bowler = match.players.get(match.bowler_id)
+    if previous_bowler:
+        previous_bowler.balls_bowled += 1
     duck = batter.runs == 0
     timeout_text = (
         "⏳ <b>BATTER AFK PENALTY! ⚠️</b>\n\n"
@@ -785,10 +968,13 @@ async def handle_bowler_timeout(match, context):
         return
     PENDING_DM.pop(bowler.user_id, None)
     # AFK bowling penalty adds six runs, but does not consume a delivery.
+    previous_runs = batter.runs
     batter.runs += 6
+    bowler.runs_conceded += 6
     match.over_runs += 6
     batter.recent_form.append(6)
     batter.recent_form = batter.recent_form[-3:]
+    await check_batting_milestone(match, batter, previous_runs, context)
     await send_media(
         context.bot, match.chat_id, "6runs",
         "⏳ <b>BOWLER AFK PENALTY! ⚠️</b>\n\n"
@@ -947,13 +1133,13 @@ async def send_over_summary(match, context):
     )
 
 def make_solo_scorecard(match):
-    """Create a polished blue-theme final scorecard image with Pillow."""
+    """Create the existing final scorecard layout in Spidey's red/white/black theme."""
     W, H = 1600, 1000
-    bg = (12, 35, 78)          # Blue shade 15-inspired deep blue
-    blue = (25, 83, 160)
-    accent = (66, 156, 255)
+    bg = (12, 12, 16)
+    blue = (190, 0, 35)       # Kept variable name to preserve the original layout code.
+    accent = (235, 25, 55)
     white = (255, 255, 255)
-    pale = (225, 237, 252)
+    pale = (238, 238, 242)
     img = Image.new("RGB", (W, H), bg)
     d = ImageDraw.Draw(img)
     try:
@@ -968,14 +1154,14 @@ def make_solo_scorecard(match):
     except OSError:
         f_brand = f_title = f_head = f_name = f_small = f_score = ImageFont.load_default()
     # Asymmetric panels; distinct from the supplied reference layout.
-    d.rounded_rectangle((55, 55, 1545, 945), radius=42, fill=(17, 48, 101), outline=(75, 145, 225), width=3)
+    d.rounded_rectangle((55, 55, 1545, 945), radius=42, fill=(24, 24, 29), outline=(205, 0, 35), width=3)
     d.rounded_rectangle((85, 85, 1515, 275), radius=30, fill=blue)
     d.text((125, 112), "♛  SPIDEY CRICKET BOT", font=f_brand, fill=white)
     d.text((125, 166), "MATCH SCORE", font=f_title, fill=white)
     players = sorted(match.players.values(), key=lambda p: (p.runs, p.wickets, -p.outs), reverse=True)
     winner = players[0] if players else None
     if winner:
-        d.rounded_rectangle((1040, 115, 1460, 245), radius=24, fill=(235, 244, 255))
+        d.rounded_rectangle((1040, 115, 1460, 245), radius=24, fill=(255, 255, 255))
         d.text((1070, 132), "TOP PERFORMER", font=f_small, fill=blue)
         d.text((1070, 172), winner.name[:22], font=f_head, fill=bg)
     d.text((120, 320), "FINAL STANDINGS", font=f_head, fill=white)
@@ -983,22 +1169,22 @@ def make_solo_scorecard(match):
     y = 385
     max_runs = max([p.runs for p in players] + [1])
     for i, player in enumerate(players[:10], 1):
-        d.rounded_rectangle((105, y-12, 1495, y+76), radius=18, fill=(238, 245, 255) if i == 1 else (27, 66, 126))
+        d.rounded_rectangle((105, y-12, 1495, y+76), radius=18, fill=(255, 255, 255) if i == 1 else (38, 38, 44))
         fg = bg if i == 1 else white
-        badge = (255, 194, 55) if i == 1 else accent
+        badge = (205, 0, 35)
         d.rounded_rectangle((125, y+5, 178, y+58), radius=14, fill=badge)
         d.text((142, y+13), str(i), font=f_name, fill=bg)
         d.text((205, y+8), player.name[:27], font=f_name, fill=fg)
         bar_x, bar_y, bar_w = 650, y+25, 340
-        d.rounded_rectangle((bar_x, bar_y, bar_x+bar_w, bar_y+18), radius=9, fill=(185, 205, 230) if i == 1 else (61, 96, 145))
+        d.rounded_rectangle((bar_x, bar_y, bar_x+bar_w, bar_y+18), radius=9, fill=(220, 220, 225) if i == 1 else (75, 75, 82))
         fill_w = max(8, int(bar_w * player.runs / max_runs))
-        d.rounded_rectangle((bar_x, bar_y, bar_x+fill_w, bar_y+18), radius=9, fill=accent if i != 1 else (240, 177, 24))
+        d.rounded_rectangle((bar_x, bar_y, bar_x+fill_w, bar_y+18), radius=9, fill=accent)
         d.text((1040, y+10), f"{player.runs} ({player.balls_faced})", font=f_score, fill=fg)
         d.text((1320, y+13), str(player.wickets), font=f_score, fill=fg)
         y += 92
         if y > 850:
             break
-    d.line((120, 875, 1480, 875), fill=(92, 139, 195), width=2)
+    d.line((120, 875, 1480, 875), fill=(205, 0, 35), width=2)
     d.text((125, 895), "SOLO MATCH  •  FINAL SCORECARD", font=f_small, fill=pale)
     d.text((1190, 895), f"BALLS PLAYED: {match.balls_done}", font=f_small, fill=pale)
     out = io.BytesIO()
@@ -1034,26 +1220,28 @@ async def finish_match(match, context):
     players = list(match.players.values())
     if not players:
         return
-    # Performance score: runs are primary; wickets add a meaningful bowling contribution.
     pom = max(players, key=lambda p: (p.runs + p.wickets * 20, p.runs, p.wickets))
+    overs = f"{pom.balls_bowled // match.spell_balls}.{pom.balls_bowled % match.spell_balls} ov" if pom.balls_bowled else "0 ov"
+    bowling = f"{pom.wickets}/{pom.runs_conceded} ({overs})"
+    batting = f"{pom.runs} ({pom.balls_faced})"
     caption = (
         "🏆 <b>PLAYER OF THE MATCH</b> 🏆\n\n"
-        f"🌟 <b>{player_mention(pom)} stole the show!</b>\n"
-        f"🏏 <b>RUNS: {pom.runs}</b>\n"
-        f"🥎 <b>WICKETS: {pom.wickets}</b>\n\n"
+        f"🌟 <b>{player_mention(pom)} stole the show!</b>\n\n"
         "🔥 <b>An outstanding performance that made the difference!</b>"
     )
+    profile_bytes=None
     try:
-        photos = await context.bot.get_user_profile_photos(pom.user_id, limit=1)
-        if photos.total_count:
-            photo = photos.photos[0][-1]
-            await context.bot.send_photo(
-                match.chat_id, photo.file_id, caption=caption, parse_mode="HTML"
-            )
-        else:
-            await context.bot.send_message(match.chat_id, caption, parse_mode="HTML")
+        photos=await context.bot.get_user_profile_photos(pom.user_id, limit=1) if pom.user_id != BOT_PLAYER_ID else None
+        if photos and photos.total_count:
+            file=await context.bot.get_file(photos.photos[0][-1].file_id)
+            profile_bytes=bytes(await file.download_as_bytearray())
     except Exception:
-        log.exception("Could not send Player of the Match profile photo")
+        log.exception("Could not fetch POTM profile photo")
+    try:
+        poster=make_pom_image(pom, batting, bowling, profile_bytes)
+        await context.bot.send_photo(match.chat_id, poster, caption=caption, parse_mode="HTML")
+    except Exception:
+        log.exception("Could not create/send Player of the Match poster")
         await context.bot.send_message(match.chat_id, caption, parse_mode="HTML")
 
 def final_scoreboard_caption(match):
@@ -1159,21 +1347,71 @@ async def help_cmd(update, context):
         "/scoreboard — Check player scores\n"
         "/batting N — Host selects batter\n"
         "/bowling N — Host selects bowler\n"
-        "/setmedia KEY — Set global media (owner)\n"
+        "/setmedia KEY — Set global media (owner; keys include 50 and 100)\n"
         "/media — Show media key status\n"
         "/endmatch or /Endmatch — End the match (host/owner)\n\n"
         "<b>Media keys:</b> " + ", ".join(MEDIA_KEYS),
         parse_mode="HTML"
     )
 
+async def can_end_match(update, match, context):
+    uid = update.effective_user.id
+    if uid == match.host_id or uid == OWNER_ID or uid in SUDOS:
+        return True
+    try:
+        member = await context.bot.get_chat_member(match.chat_id, uid)
+        return member.status in ("administrator", "creator")
+    except Exception:
+        return False
+
 async def endmatch(update, context):
     match = get_match(update)
-    if not match:
-        await update.message.reply_text("<b>No match found.</b>", parse_mode="HTML")
+    if not match or match.phase == "finished":
+        await update.message.reply_text("<b>No active match found.</b>", parse_mode="HTML")
         return
-    if not is_host(match, update.effective_user.id):
-        await update.message.reply_text("<b>Only the host can end this match.</b>", parse_mode="HTML")
+    if not await can_end_match(update, match, context):
+        await update.message.reply_text("<b>Only a group admin or the match host can end this match.</b>", parse_mode="HTML")
         return
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("YES", callback_data=f"endmatch:yes:{match.chat_id}:{match.code}"),
+        InlineKeyboardButton("NO", callback_data=f"endmatch:no:{match.chat_id}:{match.code}"),
+    ]])
+    await update.message.reply_text(
+        "⚠️ <b>Are you sure you want to end this match?</b>\n\n"
+        "📊 The current match will be terminated.\n"
+        "🏆 Current match statistics will be finalized.\n"
+        "👇 Choose an option below:",
+        parse_mode="HTML", reply_markup=keyboard
+    )
+
+async def endmatch_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    try:
+        _, choice, chat_id_text, code = query.data.split(":", 3)
+        chat_id = int(chat_id_text)
+    except (ValueError, TypeError):
+        await query.edit_message_text("This confirmation is invalid or expired.")
+        return
+    match = MATCHES.get(chat_id)
+    if not match or match.code != code or match.phase == "finished":
+        await query.edit_message_text("This match is no longer active.")
+        return
+    uid = query.from_user.id
+    allowed = uid == match.host_id or uid == OWNER_ID or uid in SUDOS
+    if not allowed:
+        try:
+            member = await context.bot.get_chat_member(chat_id, uid)
+            allowed = member.status in ("administrator", "creator")
+        except Exception:
+            allowed = False
+    if not allowed:
+        await query.answer("Only a group admin or the match host can confirm.", show_alert=True)
+        return
+    if choice == "no":
+        await query.edit_message_text("❎ <b>Match continues. End-match cancelled.</b>", parse_mode="HTML")
+        return
+    await query.edit_message_text("🏁 <b>Match ending confirmed.</b>", parse_mode="HTML")
     await finish_match(match, context)
 
 async def error_handler(update, context):
@@ -1199,13 +1437,13 @@ def build_app():
     app.add_handler(CommandHandler("setmedia", setmedia))
     app.add_handler(CommandHandler("media", media))
     app.add_handler(CommandHandler("endmatch", endmatch))
-    app.add_handler(MessageHandler(filters.Regex(r"(?i)^/Endmatch(?:@\w+)?(?:\s|$)"), endmatch), group=1)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_number_handler))
 
     app.add_handler(CallbackQueryHandler(spell_callback, pattern=r"^spell:"))
     app.add_handler(CallbackQueryHandler(bowl_callback, pattern=r"^bowl:"))
     app.add_handler(CallbackQueryHandler(bat_callback, pattern=r"^bat:"))
     app.add_handler(CallbackQueryHandler(join_request_callback, pattern=r"^(joinaccept|joindeny):"))
+    app.add_handler(CallbackQueryHandler(endmatch_callback, pattern=r"^endmatch:"))
     app.add_error_handler(error_handler)
     return app
 
