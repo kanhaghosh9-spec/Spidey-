@@ -619,22 +619,32 @@ async def begin_ball(match, context):
     # Clear stale DM assignments and set current bowler.
     if bowler.user_id == BOT_PLAYER_ID:
         match.delivery = random.randint(1, 6)
-        await context.bot.send_message(match.chat_id, "🤖 <b>Pyara Makda is preparing the delivery...</b>", parse_mode="HTML")
+        await context.bot.send_message(
+            match.chat_id,
+            "🤖 <b>Pyara Makda is preparing the delivery...</b>\n\n"
+            f"🏏 <b>Upcoming delivery for {player_mention(batter)}!</b>",
+            parse_mode="HTML"
+        )
         await ask_batter(match, context)
         return
     PENDING_DM[bowler.user_id] = (match.chat_id, match.code, turn)
 
     bot_link = "https://t.me/" + (BOT_USERNAME or "SpideyCricketBot")
     dm_button = InlineKeyboardMarkup([[InlineKeyboardButton("📩 OPEN BOT DM", url=bot_link)]])
-    await send_media(
-        context.bot, match.chat_id, "runup",
-        "📡 <b>MATCH STATUS</b>\n\n"
-        f"🏏 <b>On Strike: {esc(batter.name)} ({batter.runs} off {batter.balls_faced})</b>\n"
-        f"🎯 <b>Bowling: {esc(bowler.name)} (Over: {match.overs_completed}.{len(match.over_ball_scores)})</b>\n\n"
-        f"⚡ <b>{player_mention(bowler)}, your next delivery is waiting!</b>\n"
-        "📩 <b>Head to your DM and make your move! 🥎</b>",
-        reply_markup=dm_button
+    # Always send a plain group prompt for EVERY new ball. Do not rely on the
+    # optional runup media caption, which may be missed when media delivery fails.
+    await context.bot.send_message(
+        match.chat_id,
+        "🎯 <b>NEXT DELIVERY — BOWLER'S TURN!</b>\n\n"
+        f"🏏 <b>On Strike: {player_mention(batter)} ({batter.runs} off {batter.balls_faced})</b>\n"
+        f"🥎 <b>Bowler: {player_mention(bowler)} (Over: {match.overs_completed}.{len(match.over_ball_scores)})</b>\n\n"
+        f"⚡ <b>{player_mention(bowler)}, choose your next delivery (1–6) in the bot DM.</b>",
+        reply_markup=dm_button, parse_mode="HTML"
     )
+    # Keep the configured run-up media as a separate visual, not as the only
+    # carrier of the bowling prompt.
+    if MEDIA.get("runup"):
+        await send_media(context.bot, match.chat_id, "runup", "🏃 <b>Bowler is preparing the next delivery!</b>")
     dm_keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(str(n), callback_data=f"bowl:{match.chat_id}:{turn}:{n}")
         for n in range(1,4)
@@ -695,11 +705,10 @@ async def ask_batter(match, context, bowler_confirmation=None):
     )
     match.batter_prompt_id = prompt.message_id if prompt else None
     if batter.user_id == BOT_PLAYER_ID:
-        context.job_queue.run_once(
-            bot_batting_job, 2,
-            data={"chat_id": match.chat_id, "token": turn},
-            name=f"spidey-{match.chat_id}-botbat-{turn}"
-        )
+        # Run the bot's shot on the application's event loop directly. This
+        # avoids a JobQueue scheduling race that could leave the bot waiting
+        # until the 50-second batter timeout and being marked AFK.
+        asyncio.create_task(bot_batting_task(context, match.chat_id, turn))
 
     if prompt and match.bowler_id != BOT_PLAYER_ID:
         link = chat_message_link(match.chat_id, prompt.message_id)
@@ -723,15 +732,22 @@ async def ask_batter(match, context, bowler_confirmation=None):
         except Exception:
             log.exception("Could not send Back to Group delivery confirmation")
 
-async def bot_batting_job(context):
-    data=context.job.data
-    match=MATCHES.get(data["chat_id"])
-    if not match or match.phase != "batter" or match.turn_id != data["token"] or match.batter_id != BOT_PLAYER_ID:
+async def bot_batting_task(context, chat_id, turn):
+    # A short pause makes the bot's response feel like a real turn.
+    await asyncio.sleep(2)
+    match = MATCHES.get(chat_id)
+    if (not match or match.phase != "batter" or match.turn_id != turn
+            or match.batter_id != BOT_PLAYER_ID):
         return
-    shot=random.choices([1,2,3,4,5,6], weights=[12,10,3,22,3,20])[0]
-    await context.bot.send_message(match.chat_id, f"🤖 <b>Pyara Makda plays {shot}!</b>", parse_mode="HTML")
-    cancel_match_jobs(context, match.chat_id)
-    await resolve_ball(match, context, shot)
+    shot = random.choices([1, 2, 3, 4, 5, 6], weights=[12, 10, 3, 22, 3, 20])[0]
+    try:
+        await context.bot.send_message(
+            match.chat_id, f"🤖 <b>Pyara Makda plays {shot}!</b>", parse_mode="HTML"
+        )
+        cancel_match_jobs(context, match.chat_id)
+        await resolve_ball(match, context, shot)
+    except Exception:
+        log.exception("Bot batter could not complete its shot")
 
 async def bat_callback(update, context):
     query = update.callback_query
@@ -1233,13 +1249,14 @@ async def finish_match(match, context):
                 profile_bytes = bytes(await photo_file.download_as_bytearray())
                 caption = (
                     "🏆 PLAYER OF THE MATCH 🏆\n\n"
-                    f"🌟 — {pom.name} stole the show!\n"
+                    f"🌟 — {player_mention(pom)} stole the show!\n"
                     f"🏏 RUNS: {pom.runs}\n"
                     f"🥎 WICKETS: {pom.wickets}\n\n"
                     "🔥 An outstanding performance that made the difference!"
                 )
                 await context.bot.send_photo(
-                    match.chat_id, photo=io.BytesIO(profile_bytes), caption=caption
+                    match.chat_id, photo=io.BytesIO(profile_bytes),
+                    caption=caption, parse_mode="HTML"
                 )
     except Exception:
         log.exception("Could not fetch/send POTM profile photo")
