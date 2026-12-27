@@ -1224,14 +1224,23 @@ async def finish_match(match, context):
     if not players:
         return
     pom = max(players, key=lambda p: (p.runs + p.wickets * 20, p.runs, p.wickets))
-    # Keep the Player of the Match profile picture only: no poster, name, caption, or stats.
+    # Send the winner's Telegram profile photo with the POTM caption (no separate poster).
     try:
         if pom.user_id != BOT_PLAYER_ID:
             photos = await context.bot.get_user_profile_photos(pom.user_id, limit=1)
             if photos and photos.total_count:
                 photo_file = await context.bot.get_file(photos.photos[0][-1].file_id)
                 profile_bytes = bytes(await photo_file.download_as_bytearray())
-                await context.bot.send_photo(match.chat_id, photo=io.BytesIO(profile_bytes))
+                caption = (
+                    "🏆 PLAYER OF THE MATCH 🏆\n\n"
+                    f"🌟 — {pom.name} stole the show!\n"
+                    f"🏏 RUNS: {pom.runs}\n"
+                    f"🥎 WICKETS: {pom.wickets}\n\n"
+                    "🔥 An outstanding performance that made the difference!"
+                )
+                await context.bot.send_photo(
+                    match.chat_id, photo=io.BytesIO(profile_bytes), caption=caption
+                )
     except Exception:
         log.exception("Could not fetch/send POTM profile photo")
 
