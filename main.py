@@ -26,7 +26,7 @@ MEDIA_FILE = "media_keys.json"
 
 MEDIA_KEYS = [
     "solo", "runup", "stance", "1run", "2runs", "3runs",
-    "4runs", "5runs", "6runs", "wicket"
+    "4runs", "5runs", "6runs", "wicket", "new_batter"
 ]
 
 RUN_COMMENTARY = {
@@ -99,6 +99,8 @@ class Player:
     wickets: int = 0
     outs: int = 0
     balls_faced: int = 0
+    recent_form: list = field(default_factory=list)
+    batting_done: bool = False
     active: bool = True
     joined_order: int = 0
 
@@ -124,6 +126,7 @@ class Match:
     over_ball_scores: list = field(default_factory=list)
     over_bowler_id: Optional[int] = None
     over_batter_id: Optional[int] = None
+    overs_completed: int = 0
 
 def esc(value):
     return html.escape(str(value or ""), quote=False)
@@ -141,24 +144,34 @@ def get_match(update):
 def player_mention(player):
     return mention(player.user_id, player.name)
 
-async def send_media(bot, chat_id, key, caption, reply_markup=None):
+def chat_message_link(chat_id, message_id):
+    raw = str(chat_id)
+    if raw.startswith("-100"):
+        return f"https://t.me/c/{raw[4:]}/{message_id}"
+    return f"https://t.me/c/{raw.lstrip('-')}/{message_id}"
+
+async def send_media(bot, chat_id, key, caption, reply_markup=None, reply_to_message_id=None):
     """Send the globally configured photo/video/GIF, or bold text fallback."""
     file_id = MEDIA.get(key)
     if not file_id:
-        await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=reply_markup)
-        return
+        return await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=reply_markup,
+                                      reply_to_message_id=reply_to_message_id)
     try:
         kind = file_id.get("kind", "photo") if isinstance(file_id, dict) else "photo"
         fid = file_id.get("file_id") if isinstance(file_id, dict) else file_id
         if kind == "video":
-            await bot.send_video(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup)
+            return await bot.send_video(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup,
+                                         reply_to_message_id=reply_to_message_id)
         elif kind == "animation":
-            await bot.send_animation(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup)
+            return await bot.send_animation(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup,
+                                             reply_to_message_id=reply_to_message_id)
         else:
-            await bot.send_photo(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup)
+            return await bot.send_photo(chat_id, fid, caption=caption, parse_mode="HTML", reply_markup=reply_markup,
+                                        reply_to_message_id=reply_to_message_id)
     except Exception:
         log.exception("Media send failed for key %s", key)
-        await bot.send_message(chat_id, caption, parse_mode="HTML")
+        return await bot.send_message(chat_id, caption, parse_mode="HTML",
+                                      reply_to_message_id=reply_to_message_id)
 
 async def safe_delete(bot, chat_id, message_id):
     try:
@@ -253,7 +266,7 @@ async def startcricket(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]]
     await update.message.reply_text(
         "🏏 <b>SPIDEY CRICKET BOT • SOLO MATCH SETUP</b>\n\n"
-        "🎯 <b>Choose delivery format:</b>",
+        "🎯 <b>Choose over length:</b>",
         reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML"
     )
 
@@ -385,12 +398,14 @@ async def begin_ball(match, context):
     if match.phase != "live":
         return
     active_players = [p.user_id for p in match.players.values() if p.active]
-    if match.balls_done >= match.spell_balls or len(active_players) < 2:
+    eligible_batters = [p.user_id for p in match.players.values() if p.active and not p.batting_done]
+    if len(active_players) < 2 or not eligible_batters:
         await finish_match(match, context)
         return
-    if match.batter_id not in match.players or not match.players[match.batter_id].active:
-        next_batter = next((uid for uid in active_players if uid != match.bowler_id), None)
-        match.batter_id = next_batter
+    if (match.batter_id not in match.players or
+            not match.players[match.batter_id].active or
+            match.players[match.batter_id].batting_done):
+        match.batter_id = next((uid for uid in eligible_batters if uid != match.bowler_id), None)
     if match.bowler_id not in match.players or not match.players[match.bowler_id].active:
         next_bowler = next((uid for uid in active_players if uid != match.batter_id), None)
         match.bowler_id = next_bowler
@@ -412,8 +427,11 @@ async def begin_ball(match, context):
     dm_button = InlineKeyboardMarkup([[InlineKeyboardButton("📩 OPEN BOT DM", url=bot_link)]])
     await send_media(
         context.bot, match.chat_id, "runup",
-        f"🥎 <b>{esc(bowler.name)} IS ON THE ATTACK!</b>\n\n"
-        f"🎯 <b>{mention(bowler.user_id, bowler.name)}, check your DM — it's your turn to bowl!</b>",
+        "📡 <b>MATCH STATUS</b>\n\n"
+        f"🏏 <b>On Strike: {esc(batter.name)} ({batter.runs} off {batter.balls_faced})</b>\n"
+        f"🎯 <b>Bowling: {esc(bowler.name)} (Over: {match.overs_completed}.{len(match.over_ball_scores)})</b>\n\n"
+        f"⚡ <b>{mention(bowler.user_id, bowler.name)}, your next delivery is waiting!</b>\n"
+        "📩 <b>Head to your DM and make your move! 🥎</b>",
         reply_markup=dm_button
     )
     dm_keyboard = InlineKeyboardMarkup([[
@@ -426,8 +444,11 @@ async def begin_ball(match, context):
     try:
         await context.bot.send_message(
             bowler.user_id,
-            f"🥎 <b>Your delivery, {esc(bowler.name)}!</b>\n\n"
-            "<b>Choose your delivery (1–6) using the buttons OR type a number in this chat.</b>",
+            f"📡 <b>LIVE MATCH UPDATE</b>\n\n"
+            f"🏏 <b>Batter: {esc(batter.name)} ({batter.runs}({batter.balls_faced})*)</b>\n"
+            f"🔥 <b>Recent Form: {' • '.join(map(str, batter.recent_form[-3:])) or '—'}</b>\n\n"
+            f"🥎 <b>Over: {match.overs_completed}.{len(match.over_ball_scores)} balls</b>\n\n"
+            "<b>Your turn: choose a delivery (1–6) below or type it here.</b>",
             reply_markup=dm_keyboard, parse_mode="HTML"
         )
     except Exception:
@@ -455,33 +476,45 @@ async def bowl_callback(update, context):
     cancel_match_jobs(context, match.chat_id)
     match.delivery = number
     PENDING_DM.pop(query.from_user.id, None)
-    try:
-        await query.edit_message_text(
-            f"🥎 <b>Delivery selected: {number}</b>\n\n<b>Your delivery has been sent to the group.</b>",
-            parse_mode="HTML"
-        )
-    except Exception:
-        pass
-    await context.bot.send_message(
-        match.chat_id,
-        f"🥎 <b>Bowler's Delivery: {number}</b>",
-        parse_mode="HTML"
-    )
-    await ask_batter(match, context)
+    # Keep delivery number private. Confirmation gets a dynamic link to the
+    # actual group shot-selection message once that message has been posted.
+    await ask_batter(match, context, bowler_confirmation=query.message)
 
-async def ask_batter(match, context):
+async def ask_batter(match, context, bowler_confirmation=None):
     if match.phase != "bowler":
         return
     batter = match.players[match.batter_id]
     match.phase = "batter"
-    turn = schedule_countdown(context, match, "batter")
-    await send_media(
+    schedule_countdown(context, match, "batter")
+    prompt = await send_media(
         context.bot, match.chat_id, "stance",
-        "🚨 <b>DELIVERY INCOMING! 🥎</b>\n\n"
-        f"🏏 <b>{mention(batter.user_id, batter.name)}, you're on strike!</b>\n"
+        "🚨 <b>DELIVERY INCOMING! 🥎</b>\\n\\n"
+        f"🏏 <b>{mention(batter.user_id, batter.name)}, you're on strike!</b>\\n"
         "🎯 <b>Pick your shot — send a number (1–6)!</b>"
     )
-    match.batter_prompt_id = None
+    match.batter_prompt_id = prompt.message_id if prompt else None
+
+    if prompt:
+        link = chat_message_link(match.chat_id, prompt.message_id)
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("↩️ BACK TO GROUP", url=link)
+        ]])
+        confirmation = (
+            "✅ <b>Ball Delivered!</b>\\n\\n"
+            "🏃 <b>Great delivery! Head back to the group and see what happens! 🎯🍿</b>"
+        )
+        try:
+            if bowler_confirmation:
+                await bowler_confirmation.edit_text(
+                    confirmation, parse_mode="HTML", reply_markup=keyboard
+                )
+            else:
+                await context.bot.send_message(
+                    match.players[match.bowler_id].user_id,
+                    confirmation, parse_mode="HTML", reply_markup=keyboard
+                )
+        except Exception:
+            log.exception("Could not send Back to Group delivery confirmation")
 
 async def bat_callback(update, context):
     query = update.callback_query
@@ -505,7 +538,7 @@ async def bat_callback(update, context):
         pass
     await resolve_ball(match, context, number)
 
-async def resolve_ball(match, context, shot):
+async def resolve_ball(match, context, shot, shot_message=None):
     batter = match.players[match.batter_id]
     bowler = match.players[match.bowler_id]
     delivery = match.delivery
@@ -517,27 +550,52 @@ async def resolve_ball(match, context, shot):
         match.over_batter_id = batter.user_id
     if shot == delivery:
         batter.outs += 1
+        batter.batting_done = True
         bowler.wickets += 1
         match.over_wickets += 1
         match.over_ball_scores.append("W")
         wicket_text = (
-            f"🏏 <b>Batter's Shot: {shot}</b>\n"
-            f"🥎 <b>Bowler's Delivery: {delivery}</b>\n\n"
+            f"🏏 <b>Batter's Shot: {shot}</b>\n\n"
             f"{random.choice(WICKET_COMMENTARY)}\n"
             f"💥 <b>{player_mention(batter)} departs for {batter.runs} runs! Better luck next time! 😮</b>"
         )
-        await send_media(context.bot, match.chat_id, "wicket", wicket_text)
+        await send_media(context.bot, match.chat_id, "wicket", wicket_text,
+                         reply_to_message_id=(shot_message.message_id if shot_message else None))
         # OUT ends only this batting turn. The player stays active and can bowl
         # after the current bowler becomes the next batter (important for 2-player matches).
         # Solo rule: the bowler who dismissed the batter becomes the next batter.
-        match.batter_id = bowler.user_id
-        next_bowler = next(
-            (p.user_id for p in match.players.values() if p.active and p.user_id != bowler.user_id),
-            None
-        )
-        match.bowler_id = next_bowler
+        eligible_batters = [p.user_id for p in match.players.values()
+                            if p.active and not p.batting_done]
+        # Prefer the current bowler as next batter; if they have already batted,
+        # pass the strike to the next player who has not completed an innings.
+        if not bowler.batting_done:
+            match.batter_id = bowler.user_id
+        else:
+            match.batter_id = eligible_batters[0] if eligible_batters else None
+
+        if match.batter_id is None:
+            match.bowler_id = None
+        else:
+            next_bowler = next(
+                (p.user_id for p in match.players.values()
+                 if p.active and p.user_id != match.batter_id),
+                None
+            )
+            match.bowler_id = next_bowler
+
+        # Announce the incoming batter and attach the globally configured New_batter media.
+        if match.batter_id is not None:
+            new_batter = match.players[match.batter_id]
+            new_batter_text = (
+                f"🆕 <b>{esc(new_batter.name)} — NEW BATTER!</b>\n\n"
+                f"🏏 {player_mention(new_batter)}, you're taking the crease!\n"
+                f"⚡ You're on strike for the next delivery. Make it count! 🔥"
+            )
+            await send_media(context.bot, match.chat_id, "new_batter", new_batter_text)
     else:
         batter.runs += shot
+        batter.recent_form.append(shot)
+        batter.recent_form = batter.recent_form[-3:]
         match.over_runs += shot
         match.over_ball_scores.append(str(shot))
         key = f"{shot}run" if shot == 1 else f"{shot}runs"
@@ -547,12 +605,23 @@ async def resolve_ball(match, context, shot):
             f"💥 <b>{commentary}</b>\n\n"
             f"🏃 <b>Great shot! {player_mention(batter)}: {batter.runs} runs!</b>"
         )
-        await send_media(context.bot, match.chat_id, key, text)
+        await send_media(context.bot, match.chat_id, key, text,
+                         reply_to_message_id=(shot_message.message_id if shot_message else None))
 
     if match.batter_id is None or match.bowler_id is None:
         await finish_match(match, context)
         return
-    # The same bowler keeps bowling until the batter is OUT.
+
+    # Selected 3/6-ball spell is the over length, not a match limit.
+    if len(match.over_ball_scores) >= match.spell_balls:
+        await send_over_summary(match, context)
+        match.overs_completed += 1
+        match.over_runs = 0
+        match.over_wickets = 0
+        match.over_ball_scores.clear()
+        match.over_batter_id = match.batter_id
+        match.over_bowler_id = match.bowler_id
+
     match.phase = "live"
     await begin_ball(match, context)
 
@@ -589,7 +658,7 @@ async def text_number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         cancel_match_jobs(context, match.chat_id)
         match.batter_prompt_id = None
-        await resolve_ball(match, context, number)
+        await resolve_ball(match, context, number, shot_message=msg)
 
 async def accept_delivery(match, context, user_id, number, source_message=None):
     if match.phase != "bowler" or user_id != match.bowler_id:
@@ -601,9 +670,7 @@ async def accept_delivery(match, context, user_id, number, source_message=None):
         await source_message.reply_text(
             f"🥎 <b>Delivery selected: {number}. Sent to the group.</b>", parse_mode="HTML"
         )
-    await context.bot.send_message(
-        match.chat_id, f"🥎 <b>Bowler's Delivery: {number}</b>", parse_mode="HTML"
-    )
+    # Keep the bowler's delivery private until the batter submits a shot.
     await ask_batter(match, context)
 
 async def handle_batter_timeout(match, context):
@@ -612,6 +679,7 @@ async def handle_batter_timeout(match, context):
         await finish_match(match, context)
         return
     batter.outs += 1
+    batter.batting_done = True
     batter.balls_faced += 1
     match.balls_done += 1
     match.over_wickets += 1
@@ -624,9 +692,9 @@ async def handle_batter_timeout(match, context):
         parse_mode="HTML"
     )
     previous_bowler_id = match.bowler_id
-    match.batter_id = previous_bowler_id if previous_bowler_id in match.players and match.players[previous_bowler_id].active else None
+    match.batter_id = previous_bowler_id if previous_bowler_id in match.players else None
     next_bowler = next(
-        (p.user_id for p in match.players.values() if p.active and p.user_id != match.batter_id),
+        (p.user_id for p in match.players.values() if p.user_id != match.batter_id),
         None
     )
     match.bowler_id = next_bowler
@@ -641,22 +709,19 @@ async def handle_bowler_timeout(match, context):
     if not bowler:
         await finish_match(match, context)
         return
-    bowler.active = False
     PENDING_DM.pop(bowler.user_id, None)
     await context.bot.send_message(
         match.chat_id,
-        f"⏰ <b>BOWLER TIMEOUT! {player_mention(bowler)} has been removed from this match for not delivering in time.</b>\n"
-        "<b>They can use /rejoin and wait for host approval.</b>",
+        f"⏰ <b>BOWLER TIMEOUT! {player_mention(bowler)}, your delivery time expired.</b>\n"
+        "<b>The bowling turn will be reassigned.</b>",
         parse_mode="HTML"
     )
-    next_bowler = next(
-        (p.user_id for p in match.players.values() if p.active and p.user_id != match.batter_id),
-        None
-    )
-    if not next_bowler:
-        await finish_match(match, context)
-        return
-    match.bowler_id = next_bowler
+    alternatives = [
+        p.user_id for p in match.players.values()
+        if p.active and p.user_id not in (match.batter_id, bowler.user_id)
+    ]
+    # With only two players, keep the same bowler and give them a fresh turn.
+    match.bowler_id = alternatives[0] if alternatives else bowler.user_id
     match.phase = "live"
     await begin_ball(match, context)
 
@@ -746,13 +811,13 @@ async def scoreboard(update, context):
     )
     lines = []
     for i, p in enumerate(players, 1):
-        status = "🟢 Playing" if p.active else "❌ Out/Removed"
+        status = ("🏏 Innings completed" if p.batting_done else "🟢 Eligible") if p.active else "❌ Removed"
         lines.append(
             f"<b>{i}.</b> {player_mention(p)} — <b>{p.runs} runs | {p.wickets} wickets</b> — {status}"
         )
     await update.message.reply_text(
         "📊 <b>SOLO SCOREBOARD</b>\n\n" + ("\n".join(lines) if lines else "<i>No players.</i>") +
-        f"\n\n🏏 <b>Balls: {match.balls_done}/{match.spell_balls}</b>",
+        f"\n\n🏏 <b>Total Balls Played: {match.balls_done}</b>",
         parse_mode="HTML"
     )
 
@@ -861,7 +926,7 @@ async def finish_match(match, context):
     await context.bot.send_message(
         match.chat_id,
         "🏁 <b>THE SOLO MATCH HAS ENDED!</b>\n\n"
-        f"📊 <b>Final Balls: {match.balls_done}/{match.spell_balls}</b>",
+        f"📊 <b>Total Balls Played: {match.balls_done}</b>",
         parse_mode="HTML"
     )
     await scoreboard_for_chat(match, context)
@@ -883,7 +948,9 @@ async def finish_match(match, context):
     pom = max(players, key=lambda p: (p.runs + p.wickets * 20, p.runs, p.wickets))
     caption = (
         "🏆 <b>PLAYER OF THE MATCH</b> 🏆\n\n"
-        f"🌟 <b>{player_mention(pom)} stole the show!</b>\n\n"
+        f"🌟 <b>{player_mention(pom)} stole the show!</b>\n"
+        f"🏏 <b>RUNS: {pom.runs}</b>\n"
+        f"🥎 <b>WICKETS: {pom.wickets}</b>\n\n"
         "🔥 <b>An outstanding performance that made the difference!</b>"
     )
     try:
