@@ -639,8 +639,7 @@ async def begin_ball(match, context):
         f"🏏 <b>On Strike: {player_mention(batter)} ({batter.runs} off {batter.balls_faced})</b>\n"
         f"🎯 <b>Bowling: {player_mention(bowler)} (Over: {match.overs_completed}.{len(match.over_ball_scores)})</b>\n\n"
         f"⚡ <b>{player_mention(bowler)}, your next delivery is waiting!</b>\n"
-        "📩 <b>Head to your DM and make your move!</b>\n"
-        "🥎"
+        "📩 <b>Head to your DM and make your move! 🥎</b>"
     )
     await send_media(
         context.bot, match.chat_id, "runup", status_caption,
