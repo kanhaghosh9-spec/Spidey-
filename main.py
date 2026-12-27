@@ -242,24 +242,16 @@ def _font(size, bold=True):
             pass
     return ImageFont.load_default()
 
-def make_lobby_image(players, remaining):
-    """Render live player/time values over the approved SOLO lobby artwork."""
+def make_lobby_image():
+    """Return the untouched SOLO lobby template; never redraw dynamic values."""
     try:
-        img = Image.open(LOBBY_TEMPLATE).convert("RGB")
+        with open(LOBBY_TEMPLATE, "rb") as source:
+            data = io.BytesIO(source.read())
     except OSError:
-        img = Image.new("RGB", (1536, 1024), (248, 248, 250))
-    d = ImageDraw.Draw(img)
-    # Erase only the baked-in placeholder values; retain the original icons and labels.
-    d.rounded_rectangle((218, 510, 450, 565), radius=10, fill=(255, 255, 255))
-    d.rounded_rectangle((590, 510, 810, 565), radius=10, fill=(255, 255, 255))
-    f = _font(34, True)
-    d.text((238, 511), str(players), font=f, fill=(205, 0, 35), stroke_width=0)
-    d.text((610, 511), f"{remaining}s", font=f, fill=(205, 0, 35), stroke_width=0)
-    out = io.BytesIO()
-    img.save(out, "PNG", optimize=True)
-    out.seek(0)
-    out.name = "spidey_solo_lobby.png"
-    return out
+        data = io.BytesIO()
+    data.seek(0)
+    data.name = "spidey_solo_lobby.png"
+    return data
 
 def lobby_caption(match, remaining):
     return (
@@ -276,14 +268,19 @@ def lobby_caption(match, remaining):
     )
 
 async def refresh_lobby_message(context, match):
+    """Update only the caption; the lobby banner is uploaded once and stays static."""
     if not match.queue_message_id or match.phase != "joining":
         return
     try:
-        media=InputMediaPhoto(make_lobby_image(len(match.players), match.queue_remaining),
-                              caption=lobby_caption(match, match.queue_remaining), parse_mode="HTML")
-        await context.bot.edit_message_media(chat_id=match.chat_id, message_id=match.queue_message_id, media=media)
+        await context.bot.edit_message_caption(
+            chat_id=match.chat_id,
+            message_id=match.queue_message_id,
+            caption=lobby_caption(match, match.queue_remaining),
+            parse_mode="HTML"
+        )
     except Exception:
-        log.exception("Could not refresh SOLO lobby")
+        log.exception("Could not refresh SOLO lobby caption")
+
 
 def make_pom_image(player, batting, bowling, profile_bytes=None):
     """Create POTM artwork with the winner's rectangular profile crop and live stats."""
@@ -312,18 +309,24 @@ def make_pom_image(player, batting, bowling, profile_bytes=None):
             d.rounded_rectangle(frame, radius=54, outline=(205,0,35), width=13)
         except Exception:
             pass
-    # Replace baked-in sample name and stat figures with actual match values.
-    d.rounded_rectangle((850, 500, 1315, 590), radius=28, fill=(205, 0, 35), outline=(255,255,255), width=5)
-    d.text((885, 518), player.name[:22], font=_font(42, True), fill=(255,255,255))
+    # Name plate sits below the portrait (no overlap) and auto-fits its width.
+    name_box = (850, 530, 1315, 615)
+    d.rounded_rectangle(name_box, radius=28, fill=(205, 0, 35), outline=(255,255,255), width=5)
+    name = str(player.name or "Player")
+    max_width = name_box[2] - name_box[0] - 36
+    name_font = _font(42, True)
+    while name_font.size > 18 and d.textbbox((0, 0), name, font=name_font)[2] > max_width:
+        name_font = _font(name_font.size - 2, True)
+    bbox = d.textbbox((0, 0), name, font=name_font)
+    text_x = name_box[0] + (name_box[2] - name_box[0] - (bbox[2] - bbox[0])) // 2
+    text_y = name_box[1] + (name_box[3] - name_box[1] - (bbox[3] - bbox[1])) // 2 - bbox[1]
+    d.text((text_x, text_y), name, font=name_font, fill=(255,255,255))
     d.rounded_rectangle((55, 495, 805, 650), radius=34, fill=(255,255,255), outline=(220,35,65), width=5)
     d.text((100, 515), "BATTING", font=_font(27, True), fill=(20,20,24))
     d.text((100, 558), batting, font=_font(43, True), fill=(205,0,35))
     d.line((420, 520, 420, 625), fill=(210,20,50), width=5)
     d.text((465, 515), "BOWLING", font=_font(27, True), fill=(20,20,24))
     d.text((465, 558), bowling, font=_font(38, True), fill=(205,0,35))
-    # Replace the sample strapline with the approved slogan.
-    d.rounded_rectangle((185, 420, 810, 485), radius=18, fill=(255,255,255))
-    d.text((210, 433), "PERFORMANCE THAT SPEAKS.", font=_font(31, True), fill=(20,20,24))
     out=io.BytesIO(); img.save(out, "PNG", optimize=True); out.seek(0)
     out.name="spidey_player_of_match.png"
     return out
@@ -348,7 +351,7 @@ async def lobby_update_job(context):
 
 
 def schedule_countdown(context, match, phase):
-    """Schedule 50-second turns; SOLO lobby artwork refreshes every 10 seconds."""
+    """Schedule 50-second turns; SOLO queue updates caption only."""
     chat_id = match.chat_id
     match.turn_id += 1
     token = match.turn_id
@@ -447,7 +450,7 @@ async def spell_callback(update, context):
     MATCHES[chat_id] = match
     await query.edit_message_text("🏏 <b>SOLO MATCH QUEUE IS OPEN!</b>", parse_mode="HTML")
     caption=lobby_caption(match, 50)
-    photo=await context.bot.send_photo(query.message.chat_id, photo=make_lobby_image(0,50), caption=caption, parse_mode="HTML")
+    photo=await context.bot.send_photo(query.message.chat_id, photo=make_lobby_image(), caption=caption, parse_mode="HTML")
     match.queue_message_id=photo.message_id
     schedule_countdown(context, match, "joining")
 
