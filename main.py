@@ -1224,28 +1224,16 @@ async def finish_match(match, context):
     if not players:
         return
     pom = max(players, key=lambda p: (p.runs + p.wickets * 20, p.runs, p.wickets))
-    overs = f"{pom.balls_bowled // match.spell_balls}.{pom.balls_bowled % match.spell_balls} ov" if pom.balls_bowled else "0 ov"
-    bowling = f"{pom.wickets}/{pom.runs_conceded} ({overs})"
-    batting = f"{pom.runs} ({pom.balls_faced})"
-    caption = (
-        "🏆 <b>PLAYER OF THE MATCH</b> 🏆\n\n"
-        f"🌟 <b>{player_mention(pom)} stole the show!</b>\n\n"
-        "🔥 <b>An outstanding performance that made the difference!</b>"
-    )
-    profile_bytes=None
+    # Keep the Player of the Match profile picture only: no poster, name, caption, or stats.
     try:
-        photos=await context.bot.get_user_profile_photos(pom.user_id, limit=1) if pom.user_id != BOT_PLAYER_ID else None
-        if photos and photos.total_count:
-            file=await context.bot.get_file(photos.photos[0][-1].file_id)
-            profile_bytes=bytes(await file.download_as_bytearray())
+        if pom.user_id != BOT_PLAYER_ID:
+            photos = await context.bot.get_user_profile_photos(pom.user_id, limit=1)
+            if photos and photos.total_count:
+                photo_file = await context.bot.get_file(photos.photos[0][-1].file_id)
+                profile_bytes = bytes(await photo_file.download_as_bytearray())
+                await context.bot.send_photo(match.chat_id, photo=io.BytesIO(profile_bytes))
     except Exception:
-        log.exception("Could not fetch POTM profile photo")
-    try:
-        poster=make_pom_image(pom, batting, bowling, profile_bytes)
-        await context.bot.send_photo(match.chat_id, poster, caption=caption, parse_mode="HTML")
-    except Exception:
-        log.exception("Could not create/send Player of the Match poster")
-        await context.bot.send_message(match.chat_id, caption, parse_mode="HTML")
+        log.exception("Could not fetch/send POTM profile photo")
 
 def final_scoreboard_caption(match):
     players = sorted(match.players.values(), key=lambda p: (p.runs, p.wickets), reverse=True)
