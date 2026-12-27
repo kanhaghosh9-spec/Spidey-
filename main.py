@@ -26,7 +26,7 @@ MEDIA_FILE = "media_keys.json"
 
 MEDIA_KEYS = [
     "solo", "runup", "stance", "1run", "2runs", "3runs",
-    "4runs", "5runs", "6runs", "wicket", "new_batter"
+    "4runs", "5runs", "6runs", "wicket", "duck", "new_batter"
 ]
 
 RUN_COMMENTARY = {
@@ -99,6 +99,8 @@ class Player:
     wickets: int = 0
     outs: int = 0
     balls_faced: int = 0
+    fours: int = 0
+    sixes: int = 0
     recent_form: list = field(default_factory=list)
     batting_done: bool = False
     active: bool = True
@@ -126,6 +128,10 @@ class Match:
     over_ball_scores: list = field(default_factory=list)
     over_bowler_id: Optional[int] = None
     over_batter_id: Optional[int] = None
+    over_batter_ids: list = field(default_factory=list)
+    over_wicket_ids: list = field(default_factory=list)
+    over_summary_suppressed: bool = False
+    last_bowler_id: Optional[int] = None
     overs_completed: int = 0
 
 def esc(value):
@@ -305,23 +311,28 @@ async def joinsolo(update, context):
     match = get_match(update)
     user = update.effective_user
     if not match or match.phase != "joining":
-        if match and match.phase == "live":
+        if match and match.phase in {"live", "bowler", "batter"}:
             await create_join_request(update, context, match, rejoin=False)
         else:
             await update.message.reply_text("<b>There is no open SOLO queue.</b>", parse_mode="HTML")
         return
     if user.id in match.players:
-        await update.message.reply_text("<b>You are already in the SOLO queue.</b>", parse_mode="HTML")
+        await update.message.reply_text("<b>You are already in the SOLO lineup.</b>", parse_mode="HTML")
         return
     match.players[user.id] = Player(
         user_id=user.id, name=user.full_name, username=user.username,
-        joined_order=len(match.players) + 1
+        joined_order=max([p.joined_order for p in match.players.values()] + [0]) + 1
     )
     total = len(match.players)
     await update.message.reply_text(
         f"🏏 <b>{mention(user.id, user.full_name)} just joined SOLO! Total Players: {total}</b>",
         parse_mode="HTML"
     )
+
+async def join_command(update, context):
+    """Alias: /join joins the opening queue or requests mid-match entry."""
+    await joinsolo(update, context)
+
 
 async def leavesolo(update, context):
     match = get_match(update)
@@ -380,6 +391,8 @@ async def start_match(match, context):
     match.bowler_id = roster[1]
     match.over_batter_id = match.batter_id
     match.over_bowler_id = match.bowler_id
+    match.last_bowler_id = match.bowler_id
+    match.over_batter_ids = [match.batter_id]
     await send_media(
         context.bot, match.chat_id, "solo",
         "⚡ <b>THE SOLO BATTLE IS ON!</b>\n\n"
@@ -393,6 +406,29 @@ async def start_match(match, context):
         parse_mode="HTML"
     )
     await begin_ball(match, context)
+
+def next_in_rotation(match, after_user_id, exclude_ids=()):
+    """Pick the next active player in original join order, wrapping around."""
+    ordered = sorted(match.players.values(), key=lambda p: p.joined_order)
+    if not ordered:
+        return None
+    ids = [p.user_id for p in ordered]
+    try:
+        start = ids.index(after_user_id)
+    except ValueError:
+        start = -1
+    excluded = set(exclude_ids)
+    for step in range(1, len(ids) + 1):
+        uid = ids[(start + step) % len(ids)]
+        player = match.players[uid]
+        if player.active and uid not in excluded and uid != after_user_id:
+            return uid
+    return None
+
+
+def remember_over_batter(match, user_id):
+    if user_id and user_id not in match.over_batter_ids:
+        match.over_batter_ids.append(user_id)
 
 async def begin_ball(match, context):
     if match.phase != "live":
@@ -415,6 +451,7 @@ async def begin_ball(match, context):
 
     batter = match.players[match.batter_id]
     bowler = match.players[match.bowler_id]
+    remember_over_batter(match, batter.user_id)
     match.delivery = None
     match.batter_prompt_id = None
     match.phase = "bowler"
@@ -488,8 +525,8 @@ async def ask_batter(match, context, bowler_confirmation=None):
     schedule_countdown(context, match, "batter")
     prompt = await send_media(
         context.bot, match.chat_id, "stance",
-        "🚨 <b>DELIVERY INCOMING! 🥎</b>\\n\\n"
-        f"🏏 <b>{mention(batter.user_id, batter.name)}, you're on strike!</b>\\n"
+        "🚨 <b>DELIVERY INCOMING! 🥎</b>\n\n"
+        f"🏏 <b>{mention(batter.user_id, batter.name)}, you're on strike!</b>\n"
         "🎯 <b>Pick your shot — send a number (1–6)!</b>"
     )
     match.batter_prompt_id = prompt.message_id if prompt else None
@@ -500,7 +537,7 @@ async def ask_batter(match, context, bowler_confirmation=None):
             InlineKeyboardButton("↩️ BACK TO GROUP", url=link)
         ]])
         confirmation = (
-            "✅ <b>Ball Delivered!</b>\\n\\n"
+            "✅ <b>Ball Delivered!</b>\n\n"
             "🏃 <b>Great delivery! Head back to the group and see what happens! 🎯🍿</b>"
         )
         try:
@@ -544,56 +581,57 @@ async def resolve_ball(match, context, shot, shot_message=None):
     delivery = match.delivery
     match.balls_done += 1
     batter.balls_faced += 1
+    remember_over_batter(match, batter.user_id)
     if match.over_bowler_id is None:
         match.over_bowler_id = bowler.user_id
-    if match.over_batter_id is None:
-        match.over_batter_id = batter.user_id
     if shot == delivery:
         batter.outs += 1
         batter.batting_done = True
         bowler.wickets += 1
         match.over_wickets += 1
         match.over_ball_scores.append("W")
+        match.over_wicket_ids.append(batter.user_id)
+        duck = batter.runs == 0
         wicket_text = (
+            ("🦆 <b>DUCK! OUT WITHOUT SCORING!</b> 🦆\n\n" if duck else "🔴 <b>WICKET!</b>\n\n") +
             f"🏏 <b>Batter's Shot: {shot}</b>\n\n"
             f"{random.choice(WICKET_COMMENTARY)}\n"
-            f"💥 <b>{player_mention(batter)} departs for {batter.runs} runs! Better luck next time! 😮</b>"
+            f"💥 <b>{player_mention(batter)} departs for {batter.runs} runs ({batter.balls_faced} balls)!</b>"
         )
-        await send_media(context.bot, match.chat_id, "wicket", wicket_text,
+        await send_media(context.bot, match.chat_id, "duck" if duck else "wicket", wicket_text,
                          reply_to_message_id=(shot_message.message_id if shot_message else None))
-        # OUT ends only this batting turn. The player stays active and can bowl
-        # after the current bowler becomes the next batter (important for 2-player matches).
-        # Solo rule: the bowler who dismissed the batter becomes the next batter.
-        eligible_batters = [p.user_id for p in match.players.values()
+        # The dismissed batter's turn is complete. The previous bowler becomes
+        # the next batter, while bowling rotates to the next eligible player.
+        eligible_batters = [p.user_id for p in sorted(match.players.values(), key=lambda p:p.joined_order)
                             if p.active and not p.batting_done]
-        # Prefer the current bowler as next batter; if they have already batted,
-        # pass the strike to the next player who has not completed an innings.
-        if not bowler.batting_done:
+        if bowler.active and not bowler.batting_done:
             match.batter_id = bowler.user_id
         else:
-            match.batter_id = eligible_batters[0] if eligible_batters else None
-
+            match.batter_id = next((uid for uid in eligible_batters if uid != match.bowler_id), None)
         if match.batter_id is None:
             match.bowler_id = None
         else:
-            next_bowler = next(
-                (p.user_id for p in match.players.values()
-                 if p.active and p.user_id != match.batter_id),
-                None
-            )
-            match.bowler_id = next_bowler
-
-        # Announce the incoming batter and attach the globally configured New_batter media.
-        if match.batter_id is not None:
+            match.bowler_id = next_in_rotation(match, bowler.user_id, {match.batter_id})
+        # If the wicket changes the bowler before the over is complete, skip
+        # this over summary as requested. A wicket on the final ball still
+        # allows the normal over summary.
+        if len(match.over_ball_scores) < match.spell_balls:
+            match.over_summary_suppressed = True
+        if match.batter_id:
+            remember_over_batter(match, match.batter_id)
             new_batter = match.players[match.batter_id]
-            new_batter_text = (
-                f"🆕 <b>{esc(new_batter.name)} — NEW BATTER!</b>\n\n"
-                f"🏏 {player_mention(new_batter)}, you're taking the crease!\n"
-                f"⚡ You're on strike for the next delivery. Make it count! 🔥"
+            new_batter_caption = (
+                "🆕 <b>NEW BATTER IN!</b>\n\n"
+                f"🏏 {esc(new_batter.name)} — steps up to the crease!\n\n"
+                f"⚡ 👉 {player_mention(new_batter)}, you're on strike for the next delivery. Make it count! 🔥"
             )
-            await send_media(context.bot, match.chat_id, "new_batter", new_batter_text)
+            await send_media(context.bot, match.chat_id, "new_batter", new_batter_caption)
     else:
         batter.runs += shot
+        if shot == 4:
+            batter.fours += 1
+        elif shot == 6:
+            batter.sixes += 1
         batter.recent_form.append(shot)
         batter.recent_form = batter.recent_form[-3:]
         match.over_runs += shot
@@ -603,7 +641,7 @@ async def resolve_ball(match, context, shot, shot_message=None):
         text = (
             f"🏏 <b>Batter hit: {shot}!</b>\n"
             f"💥 <b>{commentary}</b>\n\n"
-            f"🏃 <b>Great shot! {player_mention(batter)}: {batter.runs} runs!</b>"
+            f"🏃 <b>Great shot! {player_mention(batter)}: {batter.runs} ({batter.balls_faced})!</b>"
         )
         await send_media(context.bot, match.chat_id, key, text,
                          reply_to_message_id=(shot_message.message_id if shot_message else None))
@@ -612,16 +650,28 @@ async def resolve_ball(match, context, shot, shot_message=None):
         await finish_match(match, context)
         return
 
-    # Selected 3/6-ball spell is the over length, not a match limit.
+    # A mid-over wicket changes the bowler and suppresses that over summary.
     if len(match.over_ball_scores) >= match.spell_balls:
-        await send_over_summary(match, context)
+        mid_over_bowler_change = match.over_summary_suppressed
+        if not match.over_summary_suppressed:
+            await send_over_summary(match, context)
         match.overs_completed += 1
         match.over_runs = 0
         match.over_wickets = 0
         match.over_ball_scores.clear()
+        match.over_batter_ids.clear()
+        match.over_wicket_ids.clear()
+        match.over_summary_suppressed = False
+        # Rotate the bowler after a completed over for 3+ players.
+        if len([p for p in match.players.values() if p.active]) > 2 and (
+            mid_over_bowler_change or match.bowler_id == match.over_bowler_id
+        ):
+            next_bowler = next_in_rotation(match, match.bowler_id, {match.batter_id})
+            if next_bowler:
+                match.bowler_id = next_bowler
         match.over_batter_id = match.batter_id
         match.over_bowler_id = match.bowler_id
-
+        remember_over_batter(match, match.batter_id)
     match.phase = "live"
     await begin_ball(match, context)
 
@@ -680,48 +730,84 @@ async def handle_batter_timeout(match, context):
         return
     batter.outs += 1
     batter.batting_done = True
+    batter.active = False
     batter.balls_faced += 1
     match.balls_done += 1
     match.over_wickets += 1
     match.over_ball_scores.append("W")
-    # A batting timeout ends the batting turn, not the player's participation.
-    # Keep the player active so they can bowl after the current bowler bats.
-    await context.bot.send_message(
-        match.chat_id,
-        f"⏰ <b>BATTER TIMEOUT! {player_mention(batter)} is OUT for not choosing a shot in time.</b>",
-        parse_mode="HTML"
+    match.over_wicket_ids.append(batter.user_id)
+    remember_over_batter(match, batter.user_id)
+    previous_bowler = match.players.get(match.bowler_id)
+    duck = batter.runs == 0
+    timeout_text = (
+        "⏳ <b>BATTER AFK PENALTY! ⚠️</b>\n\n"
+        f"🚨 {player_mention(batter)} failed to play the shot within the given time!\n\n"
+        f"🏏 <b>STATUS:</b> Dismissed due to AFK timeout.\n"
+        f"📊 <b>SCORE:</b> {batter.runs} ({batter.balls_faced})\n"
+        f"🦆 <b>RESULT:</b> {'DUCK' if duck else 'WICKET'}\n\n"
+        "🥎 The match continues!"
     )
-    previous_bowler_id = match.bowler_id
-    match.batter_id = previous_bowler_id if previous_bowler_id in match.players else None
-    next_bowler = next(
-        (p.user_id for p in match.players.values() if p.user_id != match.batter_id),
-        None
+    await context.bot.send_message(match.chat_id, timeout_text, parse_mode="HTML")
+    wicket_caption = (
+        ("🦆 <b>DUCK! OUT WITHOUT SCORING!</b> 🦆\n\n" if duck else "🔴 <b>WICKET!</b>\n\n") +
+        f"🏏 {player_mention(batter)} is dismissed for {batter.runs} ({batter.balls_faced})."
     )
-    match.bowler_id = next_bowler
-    if not match.batter_id or not next_bowler:
+    await send_media(context.bot, match.chat_id, "duck" if duck else "wicket", wicket_caption)
+    if previous_bowler and previous_bowler.active and not previous_bowler.batting_done:
+        match.batter_id = previous_bowler.user_id
+    else:
+        eligible = [p.user_id for p in sorted(match.players.values(), key=lambda p:p.joined_order)
+                    if p.active and not p.batting_done]
+        match.batter_id = eligible[0] if eligible else None
+    match.bowler_id = next_in_rotation(match, previous_bowler.user_id if previous_bowler else None,
+                                       {match.batter_id} if match.batter_id else set())
+    if len(match.over_ball_scores) < match.spell_balls:
+        match.over_summary_suppressed = True
+    if match.batter_id:
+        remember_over_batter(match, match.batter_id)
+        new_batter = match.players[match.batter_id]
+        await send_media(context.bot, match.chat_id, "new_batter",
+                         "🆕 <b>NEW BATTER IN!</b>\n\n"
+                         f"🏏 {esc(new_batter.name)} — steps up to the crease!\n\n"
+                         f"⚡ 👉 {player_mention(new_batter)}, you're on strike for the next delivery. Make it count! 🔥")
+    if not match.batter_id or not match.bowler_id:
         await finish_match(match, context)
         return
     match.phase = "live"
     await begin_ball(match, context)
 
+
 async def handle_bowler_timeout(match, context):
     bowler = match.players.get(match.bowler_id)
-    if not bowler:
+    batter = match.players.get(match.batter_id)
+    if not bowler or not batter:
         await finish_match(match, context)
         return
     PENDING_DM.pop(bowler.user_id, None)
-    await context.bot.send_message(
-        match.chat_id,
-        f"⏰ <b>BOWLER TIMEOUT! {player_mention(bowler)}, your delivery time expired.</b>\n"
-        "<b>The bowling turn will be reassigned.</b>",
-        parse_mode="HTML"
+    # AFK bowling penalty adds six runs, but does not consume a delivery.
+    batter.runs += 6
+    match.over_runs += 6
+    batter.recent_form.append(6)
+    batter.recent_form = batter.recent_form[-3:]
+    await send_media(
+        context.bot, match.chat_id, "6runs",
+        "⏳ <b>BOWLER AFK PENALTY! ⚠️</b>\n\n"
+        f"🚨 {player_mention(bowler)} failed to deliver the ball within the given time!\n\n"
+        "➕ <b>PENALTY: +6 RUNS | Removed from the Solo lineup.</b>\n\n"
+        "🔒 You can rejoin using /rejoin if the host approves the queue.\n\n"
+        f"👉 <b>Next Bowler:</b> {player_mention(next_in_rotation(match, bowler.user_id, {match.batter_id}) and match.players[next_in_rotation(match, bowler.user_id, {match.batter_id})]) if next_in_rotation(match, bowler.user_id, {match.batter_id}) else 'Waiting for an eligible bowler'}\n\n"
+        "📩 Check your DM for the next delivery!\n"
+        "🏏 The match continues..."
     )
-    alternatives = [
-        p.user_id for p in match.players.values()
-        if p.active and p.user_id not in (match.batter_id, bowler.user_id)
-    ]
-    # With only two players, keep the same bowler and give them a fresh turn.
-    match.bowler_id = alternatives[0] if alternatives else bowler.user_id
+    bowler.active = False
+    next_bowler_id = next_in_rotation(match, bowler.user_id, {match.batter_id})
+    match.bowler_id = next_bowler_id
+    if not match.bowler_id:
+        await context.bot.send_message(match.chat_id,
+            "⏸️ <b>No eligible bowler is available. Host approval is needed for a player to /rejoin.</b>",
+            parse_mode="HTML")
+        match.phase = "live"
+        return
     match.phase = "live"
     await begin_ball(match, context)
 
@@ -749,7 +835,7 @@ async def create_join_request(update, context, match, rejoin=False):
 
 async def rejoin(update, context):
     match = get_match(update)
-    if not match or match.phase != "live":
+    if not match or match.phase not in {"live", "bowler", "batter"}:
         await update.message.reply_text("<b>There is no live SOLO match to rejoin.</b>", parse_mode="HTML")
         return
     player = match.players.get(update.effective_user.id)
@@ -780,13 +866,15 @@ async def join_request_callback(update, context):
     player = match.players.get(user_id)
     if player and rejoining:
         player.active = True
+        # A dismissed/AFK batter keeps batting_done=True; rejoin restores only
+        # any still-pending bowling eligibility, never a second batting turn.
     elif player is None:
         try:
             chat_member = await context.bot.get_chat_member(chat_id, user_id)
             user = chat_member.user
             match.players[user_id] = Player(
                 user_id=user_id, name=user.full_name, username=user.username,
-                joined_order=len(match.players)+1
+                joined_order=max([p.joined_order for p in match.players.values()] + [0]) + 1
             )
         except Exception:
             await query.message.reply_text("<b>Could not add this player. Ask them to send /joinsolo in the group.</b>", parse_mode="HTML")
@@ -796,7 +884,7 @@ async def join_request_callback(update, context):
         return
     await query.edit_message_reply_markup(reply_markup=None)
     await query.message.reply_text("<b>✅ Host accepted the request. Player added to the SOLO lineup.</b>", parse_mode="HTML")
-    if match.phase == "live" and (match.batter_id is None or match.bowler_id is None):
+    if match.phase in {"live", "bowler", "batter"} and (match.batter_id is None or match.bowler_id is None):
         await begin_ball(match, context)
 
 async def scoreboard(update, context):
@@ -823,30 +911,38 @@ async def scoreboard(update, context):
 
 async def send_over_summary(match, context):
     bowler = match.players.get(match.over_bowler_id) if match.over_bowler_id else None
-    batter = match.players.get(match.over_batter_id) if match.over_batter_id else None
     if not bowler:
         bowler = match.players.get(match.bowler_id)
-    if not batter:
-        batter = match.players.get(match.batter_id)
     balls = match.over_ball_scores or []
     ball_text = " • ".join(str(x) for x in balls) if balls else "—"
-    sr = (batter.runs / batter.balls_faced * 100) if batter and batter.balls_faced else 0.0
-    bowler_name = player_mention(bowler) if bowler else "Unknown"
-    batter_line = (
-        f"🏏 {player_mention(batter)}: {batter.runs} ({batter.balls_faced}) • SR {sr:.1f}"
-        if batter else "🏏 No batter data"
-    )
+    batter_ids = match.over_batter_ids or ([match.over_batter_id] if match.over_batter_id else [])
+    header_mentions = " & ".join(player_mention(match.players[uid]) for uid in batter_ids if uid in match.players)
+    lines = []
+    wicket_ids = set(match.over_wicket_ids)
+    for uid in batter_ids:
+        player = match.players.get(uid)
+        if not player:
+            continue
+        sr = (player.runs / player.balls_faced * 100) if player.balls_faced else 0.0
+        line = f"🏏 {player_mention(player)}: {player.runs} ({player.balls_faced}) • SR {sr:.1f}"
+        if uid in wicket_ids:
+            lines.append("🔴 <b>WICKET</b>\n└ " + line)
+        elif uid == match.batter_id:
+            lines.append("👉🏻 <b>ON BATTING</b>\n└ " + line)
+        else:
+            lines.append("🏏 <b>BATTER</b>\n└ " + line)
+    if not lines:
+        lines.append("👉🏻 <b>ON BATTING</b>\n└ No batter data")
     await context.bot.send_message(
         match.chat_id,
         "🏁 <b>OVER COMPLETED!</b>\n\n"
-        f"🎾 {bowler_name} vs {player_mention(batter) if batter else '—'}\n\n"
+        f"🎾 {player_mention(bowler) if bowler else '—'} vs {header_mentions or '—'}\n\n"
         "📊 <b>OVER SCORECARD</b>\n"
         f"├ Bowler: {esc(bowler.name) if bowler else '—'}\n"
         f"├ Runs: {match.over_runs} R\n"
         f"├ Wickets: {match.over_wickets} W\n"
         f"└ Ball-by-Ball: [ {ball_text} ]\n\n"
-        "👉🏻 <b>ON BATTING</b>\n"
-        f"└ {batter_line}",
+        + "\n\n".join(lines),
         parse_mode="HTML"
     )
 
@@ -918,23 +1014,17 @@ async def finish_match(match, context):
     match.phase = "finished"
     match.turn_id += 1
     if match.over_ball_scores:
-        await send_over_summary(match, context)
+        if not match.over_summary_suppressed:
+            await send_over_summary(match, context)
         match.over_ball_scores.clear()
     for uid, pending in list(PENDING_DM.items()):
         if pending[0] == match.chat_id:
             PENDING_DM.pop(uid, None)
-    await context.bot.send_message(
-        match.chat_id,
-        "🏁 <b>THE SOLO MATCH HAS ENDED!</b>\n\n"
-        f"📊 <b>Total Balls Played: {match.balls_done}</b>",
-        parse_mode="HTML"
-    )
-    await scoreboard_for_chat(match, context)
     try:
         scorecard = make_solo_scorecard(match)
         await context.bot.send_photo(
             match.chat_id, photo=scorecard,
-            caption="🏆 <b>SOLO MATCH — FINAL SCORECARD</b>", parse_mode="HTML"
+            caption=final_scoreboard_caption(match), parse_mode="HTML"
         )
     except Exception:
         log.exception("Could not generate/send Solo scorecard image")
@@ -966,16 +1056,18 @@ async def finish_match(match, context):
         log.exception("Could not send Player of the Match profile photo")
         await context.bot.send_message(match.chat_id, caption, parse_mode="HTML")
 
-async def scoreboard_for_chat(match, context):
+def final_scoreboard_caption(match):
     players = sorted(match.players.values(), key=lambda p: (p.runs, p.wickets), reverse=True)
-    lines = [
-        f"<b>{i}.</b> {player_mention(p)} — <b>{p.runs} ({p.balls_faced}) balls, {p.wickets} wickets</b>"
-        for i, p in enumerate(players, 1)
-    ]
-    await context.bot.send_message(
-        match.chat_id, "📊 <b>FINAL SCOREBOARD</b>\n\n" + ("\n".join(lines) or "No players."),
-        parse_mode="HTML"
-    )
+    lines = []
+    for i, p in enumerate(players, 1):
+        sr = (p.runs / p.balls_faced * 100) if p.balls_faced else 0.0
+        lines.append(
+            f"<b>{i}. {player_mention(p)}</b>\n"
+            f"   🏏 <b>{p.runs} ({p.balls_faced})</b> | SR: <b>{sr:.1f}</b>\n"
+            f"   4️⃣ Fours: <b>{p.fours}</b> | 6️⃣ Sixes: <b>{p.sixes}</b>\n"
+            f"   🎯 Wickets: <b>{p.wickets}</b>"
+        )
+    return "📊 <b>FINAL SCOREBOARD</b>\n\n" + ("\n\n".join(lines) if lines else "No players.")
 
 async def batting(update, context):
     await select_role(update, context, "batter")
@@ -1059,6 +1151,7 @@ async def help_cmd(update, context):
         "<b>SPIDEY CRICKET — SOLO COMMANDS</b>\n\n"
         "/startcricket — Open Solo setup (group only)\n"
         "/joinsolo — Join the queue / request mid-match entry\n"
+        "/join — Quick join / mid-match queue request\n"
         "/leavesolo — Leave the open queue\n"
         "/teams — Check Solo lineup\n"
         "/forcestart — Host starts before queue timer ends\n"
@@ -1095,6 +1188,7 @@ def build_app():
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("startcricket", startcricket))
     app.add_handler(CommandHandler("joinsolo", joinsolo))
+    app.add_handler(CommandHandler("join", join_command))
     app.add_handler(CommandHandler("leavesolo", leavesolo))
     app.add_handler(CommandHandler("teams", teams))
     app.add_handler(CommandHandler("forcestart", forcestart))
