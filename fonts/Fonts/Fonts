@@ -1,0 +1,12 @@
+Spidey-/
+│
+├── main.py
+├── requirements.txt
+├── FONT_ASSETS_README.txt
+│
+└── fonts/
+    ├── Inter-ExtraBold.otf
+    ├── NotoSans-Bold.ttf
+    ├── NotoSans-Regular.ttf
+    ├── NotoSans-CondensedBold.ttf
+    └── other font files...
