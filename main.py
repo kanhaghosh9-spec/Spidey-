@@ -2284,7 +2284,8 @@ async def team_score_caption(tm):
         if tm.match_mode == "test":
             test_batter_state(st)
             max_hearts = 4 if st.get("heart_100") else 3
-            extra = f" · ❤️ {st['hearts']}/{max_hearts} · {'🚀 Loft Ready' if st.get('loft_unlocked') else f'🔒 Loft {st.get("loft_progress",0)}/10'}"
+            loft_text = "🚀 Loft Ready" if st.get("loft_unlocked") else f"🔒 Loft {st.get('loft_progress', 0)}/10"
+            extra = f" 💗{st['hearts']}/{max_hearts} · {loft_text}"
         return f"{mention(uid,p.full_name)} — <b>{st['runs']} ({st['balls']}b)</b> · SR: {sr:.1f}{extra}"
     bs=tm.bowler_stats.setdefault(tm.bowler,{"runs":0,"wickets":0,"balls":0,"dots":0}) if tm.bowler else {"runs":0,"wickets":0,"balls":0,"dots":0}
     ov=f"{tm.legal_balls//6}.{tm.legal_balls%6}"
