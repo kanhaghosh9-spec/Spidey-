@@ -8165,19 +8165,150 @@ async def miniapp_health(request):
 
 async def miniapp_home(request):
     return web.Response(
-        text="""<!doctype html>
+        text="""<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Spidey Cricket</title>
-  <style>
-    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#101014;color:#fff;font-family:Arial,sans-serif}
-    main{text-align:center;padding:28px;border:1px solid #63202a;border-radius:18px;background:#19191f;max-width:420px;margin:20px}
-    h1{color:#f04455;margin-bottom:8px}p{color:#c9c9d0}
-  </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101014">
+<title>Spidey Cricket</title>
+<style>
+*{box-sizing:border-box}
+:root{--bg:#101014;--card:#1c1c24;--red:#f04455;--muted:#aaa}
+body{margin:0;background:var(--bg);color:white;font-family:Arial,sans-serif;padding-bottom:85px}
+header{padding:25px 20px;background:linear-gradient(135deg,#270710,#a50e29);border-radius:0 0 25px 25px}
+header h1{margin:0;font-size:25px}
+header p{margin:8px 0 0;color:#e6cbd0}
+main{padding:18px;max-width:650px;margin:auto}
+.card{background:var(--card);border:1px solid #39232c;border-radius:17px;padding:18px;margin-bottom:15px}
+.welcome{font-size:20px;font-weight:bold}
+.muted{color:var(--muted);font-size:13px}
+.section{font-size:17px;margin:5px 0 13px}
+.statgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.stat{background:#29212a;padding:15px;border-radius:13px}
+.stat b{display:block;font-size:20px;color:#ff6578;margin-top:7px}
+button{border:0;border-radius:12px;padding:12px;background:linear-gradient(110deg,#a50e29,#f04455);color:white;font-weight:bold}
+nav{position:fixed;bottom:0;left:0;right:0;background:#19191f;border-top:1px solid #38303a;display:flex;justify-content:space-around;padding:12px 3px calc(12px + env(safe-area-inset-bottom));z-index:5}
+nav button{background:transparent;color:#999;padding:7px 4px;font-size:12px;flex:1}
+nav button.active{color:#ff526b;background:#32151e}
+.page{display:none}.page.active{display:block}
+.themebtn{width:100%;margin:5px 0;text-align:left}
+</style>
 </head>
-<body><main><h1>🕷 Spidey Cricket</h1><p>Mini App server is online.</p><p>Telegram Mini App interface is coming next.</p></main></body>
+<body>
+<header>
+<h1>🕷 Spidey Cricket</h1>
+<p>Your cricket universe • Play. Compete. Dominate.</p>
+</header>
+<main>
+<section id="home" class="page active">
+<div class="card">
+<div class="welcome">🏏 Welcome to Spidey Cricket!</div>
+<p class="muted">Your cricket journey starts here.</p>
+</div>
+<div class="card">
+<h3 class="section">⚡ Your Dashboard</h3>
+<div class="statgrid">
+<div class="stat">🏆 Matches<b>--</b></div>
+<div class="stat">🥇 Wins<b>--</b></div>
+<div class="stat">⭐ Level<b>--</b></div>
+<div class="stat">💵 Cash<b>--</b></div>
+</div>
+<p class="muted">Connect your Telegram account to load your stats.</p>
+</div>
+<div class="card">
+<h3 class="section">🔥 Quick Access</h3>
+<button onclick="showPage('rank')">🏆 View Rankings</button>
+<button onclick="showPage('live')" style="margin-left:5px">🔴 Live Matches</button>
+</div>
+</section>
+
+<section id="rank" class="page">
+<div class="card"><h2>🏆 Rankings</h2><p class="muted">Player leaderboards will appear here.</p></div>
+</section>
+
+<section id="live" class="page">
+<div class="card"><h2>🔴 Live Cricket</h2><p class="muted">Live matches and auctions will appear here.</p></div>
+</section>
+
+<section id="me" class="page">
+<div class="card"><h2>👤 My Profile</h2><p class="muted">Your player profile and career stats will appear here.</p></div>
+</section>
+
+<section id="settings" class="page">
+<div class="card">
+<h2>⚙ Settings</h2>
+<p class="muted">Choose your app theme.</p>
+<div id="themes"></div>
+</div>
+</section>
+</main>
+
+<nav>
+<button class="active" onclick="showPage('home',this)">⌂<br>Home</button>
+<button onclick="showPage('rank',this)">🏆<br>Rank</button>
+<button onclick="showPage('live',this)">🔴<br>Live</button>
+<button onclick="showPage('me',this)">👤<br>Me</button>
+<button onclick="showPage('settings',this)">⚙<br>Settings</button>
+</nav>
+
+<script>
+function showPage(id,btn){
+ document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+ document.getElementById(id).classList.add('active');
+ document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));
+ if(btn)btn.classList.add('active');
+ else document.querySelectorAll('nav button')[['home','rank','live','me','settings'].indexOf(id)].classList.add('active');
+}
+const themes=[
+['Spider Red','#101014','#1c1c24','#f04455'],
+['Ocean Blue','#081521','#142a3b','#35a9ff'],
+['Royal Gold','#17130a','#292315','#e6b94d'],
+['Emerald','#091810','#17291e','#42d98b'],
+['Galaxy Purple','#130d20','#261a36','#ae78ff'],
+['Cyber Cyan','#081719','#14292b','#42e5ed'],
+['Neon Green','#10180b','#202b17','#a6e64e'],
+['Blood Red','#18090b','#301419','#ff334f'],
+['Rose Pink','#1b1017','#30202a','#ff75b5'],
+['Arctic','#101a25','#1d2b39','#8bd8ff'],
+['Classic White','#f2f2f2','#ffffff','#d62945'],
+['Sky Blue','#eaf5ff','#ffffff','#238be5'],
+['Royal Gold Light','#fff8e8','#ffffff','#bd8b20'],
+['Mint Green','#eafff2','#ffffff','#159b65'],
+['Lavender','#f3edff','#ffffff','#8755ce'],
+['Rose Pink Light','#fff0f5','#ffffff','#d94b83'],
+['Sunset Orange','#fff1e8','#ffffff','#e87535'],
+['Aqua','#e8fbfb','#ffffff','#159eaa'],
+['Coral','#fff0ed','#ffffff','#e65c50'],
+['Silver','#eeeeef','#ffffff','#606875']
+];
+const holder=document.getElementById('themes');
+themes.forEach(t=>{
+ const b=document.createElement('button');
+ b.className='themebtn';
+ b.textContent='🎨 '+t[0];
+ b.onclick=()=>{
+ document.documentElement.style.setProperty('--bg',t[1]);
+ document.documentElement.style.setProperty('--card',t[2]);
+ document.documentElement.style.setProperty('--red',t[3]);
+ document.body.style.background=t[1];
+ document.body.style.color=t[1].startsWith('#f')||t[1].startsWith('#e')?'#222':'white';
+ document.querySelectorAll('.card').forEach(c=>c.style.borderColor=t[3]);
+ localStorage.setItem('spidey_theme',JSON.stringify(t));
+ };
+ holder.appendChild(b);
+});
+try{
+ const t=JSON.parse(localStorage.getItem('spidey_theme'));
+ if(t){
+ document.documentElement.style.setProperty('--bg',t[1]);
+ document.documentElement.style.setProperty('--card',t[2]);
+ document.documentElement.style.setProperty('--red',t[3]);
+ document.body.style.background=t[1];
+ }
+}catch(e){}
+</script>
+</body>
 </html>""",
         content_type="text/html",
     )
